@@ -305,6 +305,16 @@ blood lint
 blood build -o lancet
 ```
 
+## Blood DevTools Suite
+
+Pure, zero-dependency developer tools written in Blood (`v0.0.25+`):
+
+| Tool | Purpose | Site | Repo | blood.so |
+|---|---|---|---|---|
+| **lancet** | Incremental mutation testing, TUI & MCP server | [jrh89.github.io/lancet](https://jrh89.github.io/lancet/) | [JRH89/lancet](https://github.com/JRH89/lancet) | [blood.so](https://blood.so/project/jrh89--lancet/) |
+| **vein** | Semantic Git diff & typed effect/capability drift auditor | [jrh89.github.io/vein](https://jrh89.github.io/vein/) | [JRH89/vein](https://github.com/JRH89/vein) | [blood.so](https://blood.so/project/jrh89--vein/) |
+| **serum** | Effect-aware static HTML API docs & `llms.txt` exporter | [jrh89.github.io/serum](https://jrh89.github.io/serum/) | [JRH89/serum](https://github.com/JRH89/serum) | [blood.so](https://blood.so/project/jrh89--serum/) |
+
 ## License
 
 [MIT](LICENSE) © 2026 Jared Hooker

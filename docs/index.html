@@ -715,6 +715,74 @@
       color: var(--zinc500);
       font-size: 14px;
     }
+    .suite-bar {
+      margin-bottom: 32px;
+      padding-bottom: 28px;
+      border-bottom: 1px solid var(--border);
+    }
+    .suite-label {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      font-weight: 700;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      color: var(--rose);
+      margin-bottom: 14px;
+    }
+    .suite-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 14px;
+    }
+    .suite-card {
+      display: block;
+      text-decoration: none;
+      background: rgba(16, 16, 22, 0.72);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px 18px;
+      transition: border-color 0.2s, transform 0.2s, background 0.2s;
+    }
+    .suite-card:hover {
+      border-color: var(--border-hi);
+      transform: translateY(-2px);
+      background: rgba(24, 16, 22, 0.9);
+    }
+    .suite-card.current {
+      border-color: rgba(225, 29, 72, 0.55);
+      background: rgba(225, 29, 72, 0.08);
+    }
+    .suite-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+    .suite-name {
+      font-family: var(--mono);
+      font-size: 15px;
+      font-weight: 800;
+      color: var(--white);
+    }
+    .suite-pill {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.06);
+      color: var(--zinc400);
+    }
+    .suite-card.current .suite-pill {
+      background: rgba(225, 29, 72, 0.22);
+      color: var(--rose);
+    }
+    .suite-desc {
+      font-size: 13px;
+      color: var(--zinc400);
+      line-height: 1.45;
+    }
     .foot-inner {
       display: flex;
       justify-content: space-between;
@@ -727,7 +795,7 @@
     .foot-links a:hover { color: var(--rose); }
 
     @media (max-width: 900px) {
-      .bento, .split, .workers { grid-template-columns: 1fr; }
+      .bento, .split, .workers, .suite-grid { grid-template-columns: 1fr; }
       .nav-links { display: none; }
     }
   </style>
@@ -1020,13 +1088,41 @@ lancet ui . -j auto</pre>
   </main>
 
   <footer>
-    <div class="wrap foot-inner">
-      <div><strong>lancet</strong> v1.0.0 · Written in pure Blood · MIT License</div>
-      <div class="foot-links">
-        <a href="https://github.com/JRH89/lancet" target="_blank" rel="noopener">GitHub</a>
-        <a href="https://github.com/JRH89/lancet/releases/tag/v1.0.0" target="_blank" rel="noopener">Releases</a>
-        <a href="https://blood.so/project/jrh89--lancet/" target="_blank" rel="noopener">blood.so</a>
-        <a href="https://github.com/anomalyco/blood" target="_blank" rel="noopener">Blood Lang</a>
+    <div class="wrap">
+      <div class="suite-bar">
+        <div class="suite-label">Blood DevTools Suite · Pure std Blood · Zero Dependencies</div>
+        <div class="suite-grid">
+          <a class="suite-card current puddle-target" href="https://jrh89.github.io/lancet/">
+            <div class="suite-head">
+              <span class="suite-name">lancet</span>
+              <span class="suite-pill">YOU ARE HERE</span>
+            </div>
+            <div class="suite-desc">Incremental mutation testing, interactive TUI explorer, and MCP server.</div>
+          </a>
+          <a class="suite-card puddle-target" href="https://jrh89.github.io/vein/">
+            <div class="suite-head">
+              <span class="suite-name">vein</span>
+              <span class="suite-pill">DIFF &amp; EFFECTS ↗</span>
+            </div>
+            <div class="suite-desc">Semantic Git diff, typed needs/fails effect drift auditor, and CI gate.</div>
+          </a>
+          <a class="suite-card puddle-target" href="https://jrh89.github.io/serum/">
+            <div class="suite-head">
+              <span class="suite-name">serum</span>
+              <span class="suite-pill">DOCS &amp; LLMS.TXT ↗</span>
+            </div>
+            <div class="suite-desc">Effect-aware static HTML API docs (rustdoc for Blood) and llms.txt exporter.</div>
+          </a>
+        </div>
+      </div>
+      <div class="foot-inner">
+        <div><strong>lancet</strong> v1.0.1 · Written in pure Blood · MIT License</div>
+        <div class="foot-links">
+          <a href="https://github.com/JRH89/lancet" target="_blank" rel="noopener">GitHub</a>
+          <a href="https://github.com/JRH89/lancet/releases/tag/v1.0.1" target="_blank" rel="noopener">Releases</a>
+          <a href="https://blood.so/project/jrh89--lancet/" target="_blank" rel="noopener">blood.so</a>
+          <a href="https://github.com/anomalyco/blood" target="_blank" rel="noopener">Blood Lang</a>
+        </div>
       </div>
     </div>
   </footer>
@@ -1138,7 +1234,7 @@ lancet ui . -j auto</pre>
 
     // ==================== BLOOD PUDDLE HOVER TRACKING ====================
     function attachPuddles() {
-      document.querySelectorAll('.card, .btn, .sim-btn, .mut-tab, .nav-cta, .copy-btn').forEach(el => {
+      document.querySelectorAll('.card, .suite-card, .btn, .sim-btn, .mut-tab, .nav-cta, .copy-btn').forEach(el => {
         el.classList.add('puddle-target');
         el.addEventListener('mousemove', e => {
           const r = el.getBoundingClientRect();
@@ -1212,7 +1308,7 @@ lancet ui . -j auto</pre>
         spawnTrailDrop(mx, my);
         lastTrail = now;
       }
-      const hovering = e.target.closest('a, button, .card, .mut-tab, .sim-btn, #syringe-nav');
+      const hovering = e.target.closest('a, button, .card, .suite-card, .mut-tab, .sim-btn, #syringe-nav');
       cursorEl.classList.toggle('hovering', Boolean(hovering));
     });
 
