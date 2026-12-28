@@ -1003,17 +1003,18 @@
       <p class="sec-lead">Requires Blood <code>v0.0.25+</code> on your <code>PATH</code>. Zero external dependencies.</p>
 
       <div class="code-block" style="margin-bottom:20px;">
-        <button class="copy-btn" data-copy="git clone https://github.com/JRH89/lancet.git && cd lancet && blood build -o lancet && ./lancet ui . -j auto">Copy</button>
-<pre><span style="color:var(--zinc500)"># Clone and build the 1.3 MB native binary</span>
-git clone https://github.com/JRH89/lancet.git
-cd lancet
-blood build -o lancet
+        <button class="copy-btn" data-copy="curl -fsSL https://raw.githubusercontent.com/JRH89/lancet/main/install.sh | sh">Copy</button>
+<pre><span style="color:var(--zinc500)"># Quick install (Linux x86-64 &amp; macOS arm64, SHA-256 verified)</span>
+curl -fsSL https://raw.githubusercontent.com/JRH89/lancet/main/install.sh | sh
+
+<span style="color:var(--zinc500)"># Or build from source (0 dependencies)</span>
+git clone https://github.com/JRH89/lancet.git &amp;&amp; cd lancet &amp;&amp; blood build -o lancet
 
 <span style="color:var(--zinc500)"># Mutate only git-changed lines in CI (fail below 80%)</span>
-./lancet run . --diff-lines -j auto --min-score 80
+lancet run . --diff-lines -j auto --min-score 80
 
 <span style="color:var(--zinc500)"># Launch the interactive TUI explorer</span>
-./lancet ui . -j auto</pre>
+lancet ui . -j auto</pre>
       </div>
     </section>
   </main>

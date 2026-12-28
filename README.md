@@ -50,12 +50,18 @@ Passing tests only prove your code ran — they don't prove your assertions woul
 
 Requires [Blood](https://github.com/anomalyco/blood) `v0.0.25+` on your `PATH`.
 
+### Prebuilt binary (Linux x86-64 & macOS Apple Silicon)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/JRH89/lancet/main/install.sh | sh
+```
+
+### Or build from source
+
 ```sh
 git clone https://github.com/JRH89/lancet.git
 cd lancet
 blood build -o lancet
-
-# Optional: put `lancet` on your PATH
 install -m 0755 lancet "$HOME/.local/bin/lancet"
 ```
 
