@@ -1,0 +1,636 @@
+namespace lancet
+
+/// Context of an active `{ ... }` block during mutation scanning.
+@derive(Copy, Eq)
+priv enum ScopeKind {
+    FnBody
+    SkipBlock
+    Container
+}
+
+/// Checks if a byte is an ASCII uppercase letter.
+priv fn is_upper(b: u8) -> bool {
+    b >= 'A' && b <= 'Z'
+}
+
+/// Finds the previous significant token index (skipping newlines and comments).
+priv fn prev_sig(tokens: [Token], idx: u64) -> Option<u64> {
+    if idx == 0 { return .None }
+    let k = idx - 1
+    while true {
+        let tk = tokens[k].kind
+        if tk != .Newline && tk != .Comment {
+            return .Some(k)
+        }
+        if k == 0 { break }
+        k -= 1
+    }
+    .None
+}
+
+/// Finds the next significant token index (skipping newlines and comments).
+priv fn next_sig(tokens: [Token], idx: u64) -> Option<u64> {
+    let k = idx + 1
+    while k < tokens.len() {
+        let tk = tokens[k].kind
+        if tk != .Newline && tk != .Comment {
+            return .Some(k)
+        }
+        k += 1
+    }
+    .None
+}
+
+/// Checks if a token can end a value expression (so `-` or `<` after it is a binary operator).
+priv fn can_end_expr(tok: Token) -> bool {
+    match tok.kind {
+        .Number => true
+        .StringLit => true
+        .CharLit => true
+        .RParen => true
+        .RBracket => true
+        .Question => true
+        .Ident => {
+            let t = tok.text
+            t != "return" && t != "break" && t != "if" && t != "else" &&
+                t != "while" && t != "match" && t != "in" && t != "is" &&
+                t != "move" && t != "mut" && t != "let" && t != "fail" &&
+                t != "assert" && t != "requires" && t != "ensures" &&
+                t != "needs" && t != "fails" && t != "provide" && t != "try" &&
+                t != "catch" && t != "defer" && t != "errdefer" && t != "pub" &&
+                t != "priv" && t != "fn" && t != "struct" && t != "enum" &&
+                t != "const" && t != "type" && t != "loop"
+        }
+        _ => false
+    }
+}
+
+/// Heuristically detects whether a `<` token opens a generic type argument list rather than a comparison.
+/// Checks: uppercase type name right before `<` (e.g. `Vec<T>`, `Option<u64>`), or `fn name<...>` /
+/// `struct Name<...>` / `impl<...>`, or balanced `<...>` followed by `(` / `{` / `:` / `,` / `)` / `>` / `.` / `]`.
+priv fn looks_like_generic_open(tokens: [Token], idx: u64) -> bool {
+    if prev_sig(tokens, idx) is .Some(pi) {
+        let pt = tokens[pi]
+        if pt.kind == .Ident {
+            if pt.text == "impl" || pt.text == "fn" || pt.text == "struct" ||
+                pt.text == "enum" || pt.text == "trait" || pt.text == "type" {
+                return true
+            }
+            // UpperCamelCase type name immediately followed by `<` with no space, e.g. `Vec<u64>`
+            if pt.text.len() > 0 && is_upper(pt.text.byte(0)) && pt.end == tokens[idx].start {
+                return true
+            }
+        }
+        if pt.kind == .Colon || pt.kind == .Arrow {
+            return true
+        }
+    }
+
+    // Look ahead for a matching `>` on the same line with only type-like tokens inside
+    let depth: u64 = 1
+    let k = idx + 1
+    while k < tokens.len() && k < idx + 32 {
+        let tk = tokens[k]
+        if tk.kind == .Newline || tk.kind == .Semicolon || tk.kind == .LBrace || tk.kind == .RBrace {
+            return false
+        }
+        if tk.kind == .Lt {
+            depth += 1
+        } else if tk.kind == .Gt {
+            depth -= 1
+            if depth == 0 {
+                // Inspect what follows the matching `>`
+                if next_sig(tokens, k) is .Some(ni) {
+                    let nt = tokens[ni].kind
+                    if nt == .LParen || nt == .Dot || nt == .Colon || nt == .Comma ||
+                        nt == .RParen || nt == .RBracket || nt == .Gt || nt == .LBrace ||
+                        nt == .Eq || nt == .Arrow || nt == .Question {
+                        // Also make sure token immediately before `<` wasn't a number or binary expr
+                        if prev_sig(tokens, idx) is .Some(pi2) {
+                            if tokens[pi2].kind == .Number || tokens[pi2].kind == .StringLit ||
+                                tokens[pi2].kind == .CharLit {
+                                return false
+                            }
+                            // Only treat as generic if `<` had no whitespace after identifier (e.g. `foo<T>()`)
+                            if tokens[pi2].end == tokens[idx].start {
+                                return true
+                            }
+                        }
+                    }
+                }
+                return false
+            }
+        } else if tk.kind == .EqEq || tk.kind == .NotEq || tk.kind == .AndAnd ||
+            tk.kind == .OrOr || tk.kind == .Plus || tk.kind == .Minus ||
+            tk.kind == .Star || tk.kind == .Slash || tk.kind == .Percent ||
+            tk.kind == .StringLit || tk.kind == .CharLit {
+            return false
+        }
+        k += 1
+    }
+    false
+}
+
+/// Checks if a `..` token is a struct/layer rest pattern (not a numeric/slice range).
+priv fn is_rest_dotdot(tokens: [Token], idx: u64) -> bool {
+    if prev_sig(tokens, idx) is .Some(pi) {
+        let pk = tokens[pi].kind
+        if pk == .Comma || pk == .LBrace || pk == .Semicolon {
+            return true
+        }
+    }
+    if next_sig(tokens, idx) is .Some(ni) {
+        let nk = tokens[ni].kind
+        if nk == .RBrace || nk == .RBracket || nk == .RParen || nk == .Comma {
+            return true
+        }
+    }
+    false
+}
+
+/// Extracts the full line of text containing byte offset `pos`.
+pub fn extract_line(src: str, pos: u64) -> (u64, u64, str) {
+    let bytes = std.bytes.of_str(src)
+    let n = bytes.len()
+    let clamped = if pos > n { n } else { pos }
+
+    let line_start = clamped
+    while line_start > 0 && bytes[line_start - 1] != '\n' {
+        line_start -= 1
+    }
+
+    let line_end = clamped
+    while line_end < n && bytes[line_end] != '\n' {
+        line_end += 1
+    }
+    if line_end > line_start && bytes[line_end - 1] == '\r' {
+        line_end -= 1
+    }
+
+    let b = std.bytes.Bytes.with_capacity(line_end - line_start)
+    b.push_bytes(bytes.view_of()[line_start..line_end])
+    let text = b.to_str() ?? ""
+    (line_start, line_end, text)
+}
+
+/// Applies a mutant to source text and returns the mutated source string.
+pub fn apply_mutant(src: str, m: Mutant) -> str {
+    let bytes = std.bytes.of_str(src)
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n + m.replacement.len())
+    out.push_bytes(bytes.view_of()[0..m.start])
+    out.push_str(m.replacement)
+    out.push_bytes(bytes.view_of()[m.end..n])
+    out.to_str() ?? ""
+}
+
+/// Builds the mutated single-line preview for a mutant.
+priv fn build_mutated_line(src: str, start: u64, end: u64, replacement: str) -> (str, str) {
+    let (ls, le, orig_line) = extract_line(src, start)
+    let bytes = std.bytes.of_str(src)
+    let rel_start = if start >= ls { start - ls } else { 0 }
+    let rel_end = if end >= ls && end <= le { end - ls } else { le - ls }
+    let out = std.bytes.Bytes.with_capacity(orig_line.len() + replacement.len())
+    let line_slice = bytes.view_of()[ls..le]
+    out.push_bytes(line_slice[0..rel_start])
+    out.push_str(replacement)
+    out.push_bytes(line_slice[rel_end..(le - ls)])
+    let mut_line = out.to_str() ?? ""
+    (orig_line, mut_line)
+}
+
+/// Checks if a mutation kind is enabled by the filter list (empty list enables all).
+priv fn kind_allowed(kinds: [MutationKind], k: MutationKind) -> bool {
+    if kinds.len() == 0 { return true }
+    for allowed in kinds {
+        if allowed == k { return true }
+    }
+    false
+}
+
+/// Checks if a function name matches the optional filter substring.
+priv fn fn_allowed(fn_filter: str, fn_name: str) -> bool {
+    if fn_filter.is_empty() { return true }
+    fn_name.contains(fn_filter)
+}
+
+/// Parses a function header starting at `fn` keyword token index, returning (name, body_lbrace_idx).
+priv fn parse_fn_header(tokens: [Token], fn_idx: u64) -> (str, Option<u64>) {
+    let name = ""
+    let k = fn_idx + 1
+    // Collect qualified name like `Foo.bar` or `parse_u64`
+    while k < tokens.len() {
+        let tk = tokens[k]
+        if tk.kind == .Newline || tk.kind == .Comment {
+            k += 1
+            continue
+        }
+        if tk.kind == .Ident {
+            name.push(tk.text)
+            k += 1
+            // Check for `.method`
+            if next_sig(tokens, k - 1) is .Some(di) {
+                if tokens[di].kind == .Dot {
+                    if next_sig(tokens, di) is .Some(mi) {
+                        if tokens[mi].kind == .Ident {
+                            name.push(".")
+                            name.push(tokens[mi].text)
+                            k = mi + 1
+                        }
+                    }
+                }
+            }
+            break
+        }
+        break
+    }
+
+    // Scan forward to find the body `{` (skipping `needs { ... }`, `fails { ... }`, `ensures { ... }`, `from { ... }`)
+    let paren_depth: u64 = 0
+    let bracket_depth: u64 = 0
+    let skip_next_brace = false
+    while k < tokens.len() {
+        let tk = tokens[k]
+        if tk.kind == .LParen {
+            paren_depth += 1
+        } else if tk.kind == .RParen {
+            if paren_depth > 0 { paren_depth -= 1 }
+        } else if tk.kind == .LBracket {
+            bracket_depth += 1
+        } else if tk.kind == .RBracket {
+            if bracket_depth > 0 { bracket_depth -= 1 }
+        } else if paren_depth == 0 && bracket_depth == 0 {
+            if tk.kind == .Ident {
+                if tk.text == "needs" || tk.text == "fails" || tk.text == "ensures" || tk.text == "from" {
+                    skip_next_brace = true
+                }
+            } else if tk.kind == .LBrace {
+                if skip_next_brace {
+                    // Skip balanced `{ ... }` clause
+                    let d: u64 = 1
+                    k += 1
+                    while k < tokens.len() && d > 0 {
+                        if tokens[k].kind == .LBrace { d += 1 }
+                        else if tokens[k].kind == .RBrace { d -= 1 }
+                        k += 1
+                    }
+                    skip_next_brace = false
+                    continue
+                }
+                return (name, .Some(k))
+            } else if tk.kind == .Semicolon || tk.kind == .Eq {
+                // Bodiless trait/service op or `= @intrinsic(...)`
+                return (name, .None)
+            }
+        }
+        k += 1
+    }
+    (name, .None)
+}
+
+/// Checks if the current statement line starts with a non-mutatable statement (`assert`, `requires`, `ensures`, `dbg`, `const`, `type`, `@`).
+priv fn line_is_skipped_stmt(tokens: [Token], idx: u64) -> bool {
+    // Walk backwards to start of line
+    let k = idx
+    while k > 0 && tokens[k - 1].kind != .Newline {
+        k -= 1
+    }
+    while k < tokens.len() && (tokens[k].kind == .Newline || tokens[k].kind == .Comment) {
+        k += 1
+    }
+    if k >= tokens.len() { return false }
+    let first = tokens[k]
+    if first.kind == .At { return true }
+    if first.kind == .Ident {
+        let t = first.text
+        if t == "assert" || t == "requires" || t == "ensures" || t == "invariant" ||
+            t == "dbg" || t == "const" || t == "type" || t == "namespace" {
+            return true
+        }
+    }
+    // Also check if we are inside `dbg(...)`
+    let j = idx
+    let pdepth: u64 = 0
+    while j > k {
+        j -= 1
+        if tokens[j].kind == .RParen { pdepth += 1 }
+        else if tokens[j].kind == .LParen {
+            if pdepth == 0 {
+                if j > 0 && tokens[j - 1].kind == .Ident && tokens[j - 1].text == "dbg" {
+                    return true
+                }
+            } else {
+                pdepth -= 1
+            }
+        }
+    }
+    false
+}
+
+/// Checks if `idx` is inside a `match` arm pattern (between `match ... {` arm start and `=>`).
+priv fn in_match_pattern_side(tokens: [Token], idx: u64) -> bool {
+    // Look forward on the same line for `=>` before `{` or `;`
+    let k = idx + 1
+    while k < tokens.len() {
+        let tk = tokens[k]
+        if tk.kind == .Newline || tk.kind == .Semicolon || tk.kind == .LBrace || tk.kind == .RBrace {
+            return false
+        }
+        if tk.kind == .FatArrow {
+            // Only a pattern if there's no `if` guard between line start and `idx`
+            let j = idx
+            while j > 0 && tokens[j - 1].kind != .Newline && tokens[j - 1].kind != .LBrace {
+                j -= 1
+                if tokens[j].kind == .Ident && tokens[j].text == "if" {
+                    return false
+                }
+            }
+            return true
+        }
+        k += 1
+    }
+    false
+}
+
+/// Checks if `tokens[idx]` sits inside a `const` / `type` / struct field / parameter type annotation.
+priv fn is_type_annotation_token(tokens: [Token], idx: u64) -> bool {
+    if prev_sig(tokens, idx) is .Some(pi) {
+        if tokens[pi].kind == .Colon || tokens[pi].kind == .Arrow {
+            return true
+        }
+    }
+    false
+}
+
+/// Plans all Blood-aware candidate mutations for one source file.
+pub fn plan_mutations(
+    file: str,
+    src: str,
+    kinds: [MutationKind],
+    fn_filter: str,
+    max_per_fn: u64,
+    start_id: u64,
+) -> (Vec<Mutant>, u64) {
+    let tokens = tokenize(src)
+    let n = tokens.len()
+    let next_id = start_id
+    let mutants: Vec<Mutant> = []
+
+    // Scope stack for `{ ... }` blocks
+    let scopes: Vec<ScopeKind> = []
+    let fn_stack: Vec<str> = []
+    let current_fn = ""
+    let fn_counts: Map<str, u64> = Map.new()
+
+    // Track generic `<...>` depth so `>` closing a generic isn't mutated as `>=`
+    let generic_depth: u64 = 0
+    // Track index of pending `fn` body `{`
+    let pending_fn_brace: Option<u64> = .None
+    let pending_fn_name = ""
+    let pending_scope: ScopeKind = .FnBody
+    let has_pending_scope = false
+
+    let i: u64 = 0
+    while i < n {
+        let tok = tokens[i]
+
+        // Track top-level & container-level item headers
+        let in_skip = scopes.len() > 0 && scopes[scopes.len() - 1] == .SkipBlock
+        let in_fn = scopes.len() > 0 && scopes[scopes.len() - 1] == .FnBody
+
+        if !in_skip && !in_fn && tok.kind == .Ident {
+            if tok.text == "test" {
+                pending_scope = .SkipBlock
+                has_pending_scope = true
+            } else if tok.text == "struct" || tok.text == "enum" || tok.text == "trait" ||
+                tok.text == "service" || tok.text == "bundle" {
+                pending_scope = .SkipBlock
+                has_pending_scope = true
+            } else if tok.text == "impl" || tok.text == "layer" {
+                pending_scope = .Container
+                has_pending_scope = true
+            } else if tok.text == "fn" {
+                let (fname, body_brace) = parse_fn_header(tokens.view_of(), i)
+                if body_brace is .Some(bidx) {
+                    pending_fn_brace = .Some(bidx)
+                    pending_fn_name = fname
+                    has_pending_scope = false
+                }
+            }
+        }
+
+        // Track brace open/close
+        if tok.kind == .LBrace {
+            if pending_fn_brace is .Some(bidx) && bidx == i {
+                scopes.push(.FnBody)
+                fn_stack.push(current_fn.clone())
+                current_fn = pending_fn_name.clone()
+                pending_fn_brace = .None
+                pending_fn_name = ""
+            } else if has_pending_scope {
+                scopes.push(pending_scope)
+                fn_stack.push(current_fn.clone())
+                has_pending_scope = false
+            } else if scopes.len() > 0 {
+                let top = scopes[scopes.len() - 1]
+                scopes.push(top)
+                fn_stack.push(current_fn.clone())
+            } else {
+                scopes.push(.SkipBlock)
+                fn_stack.push(current_fn.clone())
+            }
+            generic_depth = 0
+            i += 1
+            continue
+        }
+
+        if tok.kind == .RBrace {
+            if scopes.len() > 0 {
+                scopes.truncate(scopes.len() - 1)
+                if fn_stack.len() > 0 {
+                    let prev_idx = fn_stack.len() - 1
+                    current_fn = fn_stack[prev_idx].clone()
+                    fn_stack.truncate(prev_idx)
+                }
+            }
+            generic_depth = 0
+            i += 1
+            continue
+        }
+
+        // Only emit mutations inside `fn` bodies
+        if !in_fn {
+            i += 1
+            continue
+        }
+
+        // Reset generic depth at statement/expression boundaries
+        if tok.kind == .Newline || tok.kind == .Semicolon {
+            generic_depth = 0
+            i += 1
+            continue
+        }
+
+        // Handle generic `<...>` tracking
+        if tok.kind == .Lt && looks_like_generic_open(tokens.view_of(), i) {
+            generic_depth += 1
+            i += 1
+            continue
+        }
+        if tok.kind == .Gt && generic_depth > 0 {
+            generic_depth -= 1
+            i += 1
+            continue
+        }
+        if generic_depth > 0 {
+            i += 1
+            continue
+        }
+
+        // Skip non-mutatable statements, attributes, patterns, and type positions
+        if line_is_skipped_stmt(tokens.view_of(), i) ||
+            in_match_pattern_side(tokens.view_of(), i) ||
+            is_type_annotation_token(tokens.view_of(), i) {
+            i += 1
+            continue
+        }
+
+        if !fn_allowed(fn_filter, current_fn) {
+            i += 1
+            continue
+        }
+
+        // Collect candidate replacements for this token
+        let candidates: Vec<(MutationKind, str)> = []
+
+        match tok.kind {
+            .Lt => {
+                candidates.push((.RelBoundary, "<="))
+                candidates.push((.RelNegate, ">="))
+            }
+            .LtEq => {
+                candidates.push((.RelBoundary, "<"))
+                candidates.push((.RelNegate, ">"))
+            }
+            .Gt => {
+                candidates.push((.RelBoundary, ">="))
+                candidates.push((.RelNegate, "<="))
+            }
+            .GtEq => {
+                candidates.push((.RelBoundary, ">"))
+                candidates.push((.RelNegate, "<"))
+            }
+            .EqEq => {
+                candidates.push((.RelNegate, "!="))
+            }
+            .NotEq => {
+                candidates.push((.RelNegate, "=="))
+            }
+            .AndAnd => {
+                candidates.push((.LogicOp, "||"))
+            }
+            .OrOr => {
+                candidates.push((.LogicOp, "&&"))
+            }
+            .DotDot => {
+                if !is_rest_dotdot(tokens.view_of(), i) {
+                    // Only mutate `..` to `..=` in `for` loops (not slice indexing `[a..b]`)
+                    let in_for_line = false
+                    let j = i
+                    while j > 0 && tokens[j - 1].kind != .Newline {
+                        j -= 1
+                        if tokens[j].kind == .Ident && tokens[j].text == "for" {
+                            in_for_line = true
+                            break
+                        }
+                    }
+                    if in_for_line {
+                        candidates.push((.RangeBound, "..="))
+                    }
+                }
+            }
+            .DotDotEq => {
+                candidates.push((.RangeBound, ".."))
+            }
+            .Plus => {
+                if prev_sig(tokens.view_of(), i) is .Some(pi) && can_end_expr(tokens[pi]) {
+                    candidates.push((.ArithOp, "-"))
+                }
+            }
+            .Minus => {
+                // Only mutate binary subtraction, never unary negation (`-1`, `return -x`)
+                if prev_sig(tokens.view_of(), i) is .Some(pi) && can_end_expr(tokens[pi]) {
+                    candidates.push((.ArithOp, "+"))
+                }
+            }
+            .Star => {
+                if prev_sig(tokens.view_of(), i) is .Some(pi) && can_end_expr(tokens[pi]) {
+                    candidates.push((.ArithOp, "/"))
+                }
+            }
+            .Slash => {
+                if prev_sig(tokens.view_of(), i) is .Some(pi) && can_end_expr(tokens[pi]) {
+                    candidates.push((.ArithOp, "*"))
+                }
+            }
+            .Percent => {
+                if prev_sig(tokens.view_of(), i) is .Some(pi) && can_end_expr(tokens[pi]) {
+                    candidates.push((.ArithOp, "*"))
+                }
+            }
+            .PlusEq => {
+                candidates.push((.ArithOp, "-="))
+            }
+            .MinusEq => {
+                candidates.push((.ArithOp, "+="))
+            }
+            .Bang => {
+                // Unary `!expr` -> `expr` (replace `!` with empty string)
+                let is_prefix = match prev_sig(tokens.view_of(), i) {
+                    .None => true
+                    .Some(pi) => !can_end_expr(tokens[pi])
+                }
+                if is_prefix {
+                    candidates.push((.UnaryNot, ""))
+                }
+            }
+            .Ident => {
+                if tok.text == "true" {
+                    candidates.push((.BoolLit, "false"))
+                } else if tok.text == "false" {
+                    candidates.push((.BoolLit, "true"))
+                }
+            }
+            _ => ()
+        }
+
+        for cand in candidates {
+            let (mk, repl) = cand
+            if !kind_allowed(kinds, mk) { continue }
+            let cur_count = fn_counts.lookup(current_fn) ?? 0
+            if max_per_fn > 0 && cur_count >= max_per_fn { continue }
+
+            let (orig_line, mut_line) = build_mutated_line(src, tok.start, tok.end, repl)
+            mutants.push(Mutant {
+                id: next_id
+                file: file.clone()
+                fn_name: current_fn.clone()
+                line: tok.line
+                col: tok.col
+                start: tok.start
+                end: tok.end
+                kind: mk
+                original: tok.text.clone()
+                replacement: repl.clone()
+                line_text: orig_line
+                mutated_line_text: mut_line
+            })
+            next_id += 1
+            fn_counts.insert(current_fn.clone(), cur_count + 1)
+        }
+
+        i += 1
+    }
+
+    (mutants, next_id)
+}

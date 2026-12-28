@@ -1,0 +1,229 @@
+namespace lancet
+
+pub const VERSION: str = "0.1.0"
+
+/// Error raised by Lancet CLI, discovery, or runner operations.
+@derive(Show)
+pub struct LancetError {
+    pub message: str
+}
+
+/// Token kind produced by the Blood lexer.
+@derive(Copy, Eq, Show)
+pub enum TokenKind {
+    Ident
+    Number
+    StringLit
+    CharLit
+    Comment
+    Newline
+    // Delimiters
+    LBrace
+    RBrace
+    LParen
+    RParen
+    LBracket
+    RBracket
+    // Punctuation
+    Comma
+    Colon
+    Semicolon
+    Dot
+    At
+    Question
+    Arrow
+    FatArrow
+    // Mutatable operators
+    Lt
+    LtEq
+    Gt
+    GtEq
+    EqEq
+    NotEq
+    AndAnd
+    OrOr
+    DotDot
+    DotDotEq
+    QuestionQuestion
+    Plus
+    Minus
+    Star
+    Slash
+    Percent
+    PlusEq
+    MinusEq
+    StarEq
+    SlashEq
+    Bang
+    // Other operators
+    Eq
+    Amp
+    Pipe
+    Caret
+    Tilde
+    Other
+}
+
+/// A single lexical token with exact byte offsets and 1-based line/column.
+pub struct Token {
+    pub kind: TokenKind
+    pub start: u64
+    pub end: u64
+    pub line: u64
+    pub col: u64
+    pub text: str
+}
+
+/// Category of a Blood source mutation.
+@derive(Copy, Eq, Show)
+pub enum MutationKind {
+    RelBoundary
+    RelNegate
+    RangeBound
+    LogicOp
+    BoolLit
+    ArithOp
+    UnaryNot
+}
+
+/// Returns the short CLI/JSON name for a mutation category.
+pub fn MutationKind.slug(k: MutationKind) -> str {
+    match k {
+        .RelBoundary => "boundary"
+        .RelNegate => "negate"
+        .RangeBound => "range"
+        .LogicOp => "logic"
+        .BoolLit => "bool"
+        .ArithOp => "arith"
+        .UnaryNot => "not"
+    }
+}
+
+/// Parses a mutation kind slug (or returns `.None` if unknown).
+pub fn parse_mutation_kind(s: str) -> Option<MutationKind> {
+    let lower = s.trim()
+    if lower == "boundary" || lower == "rel_boundary" { return .Some(.RelBoundary) }
+    if lower == "negate" || lower == "rel_negate" { return .Some(.RelNegate) }
+    if lower == "range" || lower == "range_bound" { return .Some(.RangeBound) }
+    if lower == "logic" || lower == "logic_op" { return .Some(.LogicOp) }
+    if lower == "bool" || lower == "bool_lit" { return .Some(.BoolLit) }
+    if lower == "arith" || lower == "arith_op" { return .Some(.ArithOp) }
+    if lower == "not" || lower == "unary_not" { return .Some(.UnaryNot) }
+    .None
+}
+
+/// A single planned source mutation.
+pub struct Mutant {
+    pub id: u64
+    pub file: str
+    pub fn_name: str
+    pub line: u64
+    pub col: u64
+    pub start: u64
+    pub end: u64
+    pub kind: MutationKind
+    pub original: str
+    pub replacement: str
+    pub line_text: str
+    pub mutated_line_text: str
+}
+
+/// Outcome of executing a single mutant against the test suite.
+@derive(Copy, Eq, Show)
+pub enum Outcome {
+    Killed
+    Survived
+    CompileError
+    Timeout
+    Uncovered
+}
+
+/// Returns the lowercase label for an outcome.
+pub fn Outcome.label(o: Outcome) -> str {
+    match o {
+        .Killed => "killed"
+        .Survived => "survived"
+        .CompileError => "unviable"
+        .Timeout => "timeout"
+        .Uncovered => "uncovered"
+    }
+}
+
+/// Full execution record for one mutant.
+pub struct MutantResult {
+    pub mutant: Mutant
+    pub outcome: Outcome
+    pub elapsed_ms: u64
+    pub killed_by: str
+    pub detail: str
+}
+
+/// Function metadata discovered from `blood map --sig --json`.
+pub struct FunctionInfo {
+    pub name: str
+    pub file: str
+    pub visibility: str
+    pub sig: str
+    pub exprs: u64
+    pub cc: u64
+}
+
+/// Output format for CLI reports.
+@derive(Copy, Eq, Show)
+pub enum OutputFormat {
+    Text
+    Json
+    Markdown
+}
+
+/// Configuration for a Lancet mutation scan or run.
+pub struct RunConfig {
+    pub root: str = "."
+    pub file_filter: str = ""
+    pub fn_filter: str = ""
+    pub kinds: Vec<MutationKind> = []
+    pub limit: u64 = 0
+    pub max_per_fn: u64 = 0
+    pub timeout_sec: u64 = 15
+    pub engine: str = ""
+    pub only_diff: bool = false
+    pub skip_uncovered: bool = true
+    pub format: OutputFormat = .Text
+    pub color: bool = true
+    pub verbose: bool = false
+    pub show_killed: bool = false
+    pub fail_on_survivor: bool = false
+    pub min_score: u64 = 0
+    pub quiet_progress: bool = false
+}
+
+/// Aggregate result of a complete Lancet run.
+pub struct RunSummary {
+    pub root: str
+    pub total_planned: u64
+    pub killed: u64
+    pub survived: u64
+    pub unviable: u64
+    pub timed_out: u64
+    pub uncovered: u64
+    pub elapsed_ms: u64
+    pub baseline_ms: u64
+    pub results: Vec<MutantResult>
+}
+
+/// Computes mutation score percentage in [0, 100] as (killed + timeout) / (killed + timeout + survived).
+/// Returns 100 when there are no viable tested mutants.
+pub fn RunSummary.score_pct(s: RunSummary) -> u64 {
+    let caught = s.killed + s.timed_out
+    let denom = caught + s.survived
+    if denom == 0 { return 100 }
+    (caught * 100) / denom
+}
+
+/// Computes mutation score tenths (e.g., 875 means 87.5%) for display.
+pub fn RunSummary.score_tenths(s: RunSummary) -> u64 {
+    let caught = s.killed + s.timed_out
+    let denom = caught + s.survived
+    if denom == 0 { return 1000 }
+    (caught * 1000) / denom
+}

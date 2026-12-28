@@ -1,0 +1,408 @@
+namespace lancet
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn slice_owned(src: str, start: u64, end: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(end - start)
+    let raw = std.bytes.of_str(src)
+    b.push_bytes(raw.view_of()[start..end])
+    b.to_str() ?? ""
+}
+
+/// Tokenizes Blood source code into a flat stream of tokens with exact byte offsets and line/col.
+pub fn tokenize(src: str) -> Vec<Token> {
+    let bytes = std.bytes.of_str(src)
+    let n = bytes.len()
+    let tokens: Vec<Token> = []
+    let i: u64 = 0
+    let line: u64 = 1
+    let col: u64 = 1
+
+    while i < n {
+        let b = bytes[i]
+
+        // Horizontal whitespace
+        if b == ' ' || b == '\t' || b == '\r' {
+            i += 1
+            col += 1
+            continue
+        }
+
+        // Newline
+        if b == '\n' {
+            tokens.push(Token {
+                kind: .Newline
+                start: i
+                end: i + 1
+                line
+                col
+                text: "\n"
+            })
+            i += 1
+            line += 1
+            col = 1
+            continue
+        }
+
+        // Line comment: // or ///
+        if b == '/' && i + 1 < n && bytes[i + 1] == '/' {
+            let start = i
+            let start_col = col
+            while i < n && bytes[i] != '\n' {
+                i += 1
+                col += 1
+            }
+            tokens.push(Token {
+                kind: .Comment
+                start
+                end: i
+                line
+                col: start_col
+                text: slice_owned(src, start, i)
+            })
+            continue
+        }
+
+        // Raw string literal: r"..." or r#"..."#
+        if b == 'r' && i + 1 < n && (bytes[i + 1] == '"' || bytes[i + 1] == '#') {
+            let start = i
+            let start_line = line
+            let start_col = col
+            // Check if this is r#ident (raw identifier) vs raw string r#"..."#
+            if bytes[i + 1] == '#' {
+                let hashes: u64 = 0
+                let k = i + 1
+                while k < n && bytes[k] == '#' {
+                    hashes += 1
+                    k += 1
+                }
+                if k < n && bytes[k] == '"' {
+                    // Raw string with hashes
+                    i = k + 1
+                    col += hashes + 2
+                    while i < n {
+                        if bytes[i] == '"' {
+                            let h: u64 = 0
+                            while h < hashes && i + 1 + h < n && bytes[i + 1 + h] == '#' {
+                                h += 1
+                            }
+                            if h == hashes {
+                                i += 1 + hashes
+                                col += 1 + hashes
+                                break
+                            }
+                        }
+                        if bytes[i] == '\n' {
+                            line += 1
+                            col = 1
+                        } else {
+                            col += 1
+                        }
+                        i += 1
+                    }
+                    tokens.push(Token {
+                        kind: .StringLit
+                        start
+                        end: i
+                        line: start_line
+                        col: start_col
+                        text: slice_owned(src, start, i)
+                    })
+                    continue
+                }
+                if hashes == 1 && k < n && is_ident_start(bytes[k]) {
+                    // Raw identifier like r#test or r#region
+                    i = k
+                    col += 2
+                    while i < n && is_ident_cont(bytes[i]) {
+                        i += 1
+                        col += 1
+                    }
+                    tokens.push(Token {
+                        kind: .Ident
+                        start
+                        end: i
+                        line: start_line
+                        col: start_col
+                        text: slice_owned(src, start, i)
+                    })
+                    continue
+                }
+            } else {
+                // r"..."
+                i += 2
+                col += 2
+                while i < n && bytes[i] != '"' {
+                    if bytes[i] == '\n' {
+                        line += 1
+                        col = 1
+                    } else {
+                        col += 1
+                    }
+                    i += 1
+                }
+                if i < n {
+                    i += 1
+                    col += 1
+                }
+                tokens.push(Token {
+                    kind: .StringLit
+                    start
+                    end: i
+                    line: start_line
+                    col: start_col
+                    text: slice_owned(src, start, i)
+                })
+                continue
+            }
+        }
+
+        // Triple-quoted multiline string: """..."""
+        if b == '"' && i + 2 < n && bytes[i + 1] == '"' && bytes[i + 2] == '"' {
+            let start = i
+            let start_line = line
+            let start_col = col
+            i += 3
+            col += 3
+            while i < n {
+                if i + 2 < n && bytes[i] == '"' && bytes[i + 1] == '"' && bytes[i + 2] == '"' {
+                    i += 3
+                    col += 3
+                    break
+                }
+                if bytes[i] == '\\' && i + 1 < n {
+                    i += 2
+                    col += 2
+                    continue
+                }
+                if bytes[i] == '\n' {
+                    line += 1
+                    col = 1
+                } else {
+                    col += 1
+                }
+                i += 1
+            }
+            tokens.push(Token {
+                kind: .StringLit
+                start
+                end: i
+                line: start_line
+                col: start_col
+                text: slice_owned(src, start, i)
+            })
+            continue
+        }
+
+        // Regular string literal: "..."
+        if b == '"' {
+            let start = i
+            let start_line = line
+            let start_col = col
+            i += 1
+            col += 1
+            while i < n && bytes[i] != '"' {
+                if bytes[i] == '\\' && i + 1 < n {
+                    if bytes[i + 1] == '\n' {
+                        line += 1
+                        col = 1
+                    } else {
+                        col += 2
+                    }
+                    i += 2
+                    continue
+                }
+                if bytes[i] == '\n' {
+                    line += 1
+                    col = 1
+                } else {
+                    col += 1
+                }
+                i += 1
+            }
+            if i < n {
+                i += 1
+                col += 1
+            }
+            tokens.push(Token {
+                kind: .StringLit
+                start
+                end: i
+                line: start_line
+                col: start_col
+                text: slice_owned(src, start, i)
+            })
+            continue
+        }
+
+        // Char literal: 'a' or '\n' or '\x7f'
+        if b == '\'' {
+            let start = i
+            let start_col = col
+            i += 1
+            col += 1
+            while i < n && bytes[i] != '\'' && bytes[i] != '\n' {
+                if bytes[i] == '\\' && i + 1 < n {
+                    i += 2
+                    col += 2
+                    continue
+                }
+                i += 1
+                col += 1
+            }
+            if i < n && bytes[i] == '\'' {
+                i += 1
+                col += 1
+            }
+            tokens.push(Token {
+                kind: .CharLit
+                start
+                end: i
+                line
+                col: start_col
+                text: slice_owned(src, start, i)
+            })
+            continue
+        }
+
+        // Identifiers and keywords
+        if is_ident_start(b) {
+            let start = i
+            let start_col = col
+            while i < n && is_ident_cont(bytes[i]) {
+                i += 1
+                col += 1
+            }
+            tokens.push(Token {
+                kind: .Ident
+                start
+                end: i
+                line
+                col: start_col
+                text: slice_owned(src, start, i)
+            })
+            continue
+        }
+
+        // Numeric literals (including hex/bin/oct, underscores, float decimals, type suffixes)
+        if is_digit(b) {
+            let start = i
+            let start_col = col
+            while i < n {
+                let c = bytes[i]
+                if is_ident_cont(c) {
+                    i += 1
+                    col += 1
+                } else if c == '.' && i + 1 < n && is_digit(bytes[i + 1]) {
+                    i += 1
+                    col += 1
+                } else {
+                    break
+                }
+            }
+            tokens.push(Token {
+                kind: .Number
+                start
+                end: i
+                line
+                col: start_col
+                text: slice_owned(src, start, i)
+            })
+            continue
+        }
+
+        // Three-char operators
+        if b == '.' && i + 2 < n && bytes[i + 1] == '.' && bytes[i + 2] == '=' {
+            tokens.push(Token { kind: .DotDotEq, start: i, end: i + 3, line, col, text: "..=" })
+            i += 3
+            col += 3
+            continue
+        }
+
+        // Two-char operators
+        if i + 1 < n {
+            let b2 = bytes[i + 1]
+            let two_kind: Option<TokenKind> = if b == '<' && b2 == '=' { .Some(.LtEq) }
+                else if b == '>' && b2 == '=' { .Some(.GtEq) }
+                else if b == '=' && b2 == '=' { .Some(.EqEq) }
+                else if b == '!' && b2 == '=' { .Some(.NotEq) }
+                else if b == '&' && b2 == '&' { .Some(.AndAnd) }
+                else if b == '|' && b2 == '|' { .Some(.OrOr) }
+                else if b == '.' && b2 == '.' { .Some(.DotDot) }
+                else if b == '?' && b2 == '?' { .Some(.QuestionQuestion) }
+                else if b == '+' && b2 == '=' { .Some(.PlusEq) }
+                else if b == '-' && b2 == '=' { .Some(.MinusEq) }
+                else if b == '*' && b2 == '=' { .Some(.StarEq) }
+                else if b == '/' && b2 == '=' { .Some(.SlashEq) }
+                else if b == '-' && b2 == '>' { .Some(.Arrow) }
+                else if b == '=' && b2 == '>' { .Some(.FatArrow) }
+                else if (b == '<' && b2 == '<') || (b == '>' && b2 == '>') { .Some(.Other) }
+                else { .None }
+            if two_kind is .Some(tk) {
+                tokens.push(Token {
+                    kind: tk
+                    start: i
+                    end: i + 2
+                    line
+                    col
+                    text: slice_owned(src, i, i + 2)
+                })
+                i += 2
+                col += 2
+                continue
+            }
+        }
+
+        // Single-char tokens
+        let kind: TokenKind = match b {
+            '{' => .LBrace
+            '}' => .RBrace
+            '(' => .LParen
+            ')' => .RParen
+            '[' => .LBracket
+            ']' => .RBracket
+            ',' => .Comma
+            ':' => .Colon
+            ';' => .Semicolon
+            '.' => .Dot
+            '@' => .At
+            '?' => .Question
+            '<' => .Lt
+            '>' => .Gt
+            '+' => .Plus
+            '-' => .Minus
+            '*' => .Star
+            '/' => .Slash
+            '%' => .Percent
+            '!' => .Bang
+            '=' => .Eq
+            '&' => .Amp
+            '|' => .Pipe
+            '^' => .Caret
+            '~' => .Tilde
+            _ => .Other
+        }
+        tokens.push(Token {
+            kind
+            start: i
+            end: i + 1
+            line
+            col
+            text: slice_owned(src, i, i + 1)
+        })
+        i += 1
+        col += 1
+    }
+
+    tokens
+}

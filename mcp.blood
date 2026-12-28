@@ -1,0 +1,239 @@
+namespace lancet
+
+/// Extracts a raw JSON `id` token (integer or quoted string) for echoing in JSON-RPC responses.
+priv fn extract_jsonrpc_id(cur: std.json.Cursor) -> str {
+    let opt_res = try cur.opt_field("id")
+    let .Ok(.Some(id_cur)) = opt_res else { return "null" }
+    let int_res = try id_cur.as_i64()
+    if int_res is .Ok(n) {
+        let s = ""
+        std.text.push_i64(mut s, n)
+        return s
+    }
+    let str_res = try id_cur.as_str()
+    if str_res is .Ok(sv) {
+        let b = std.bytes.Bytes.new()
+        std.json.push_str(mut b, sv)
+        return b.to_str() ?? "null"
+    }
+    "null"
+}
+
+/// Parses comma-separated mutation kind slugs into a Vec<MutationKind>.
+pub fn parse_kinds_csv(csv: str) -> Vec<MutationKind> {
+    let out: Vec<MutationKind> = []
+    if csv.trim().is_empty() { return out }
+    let parts = csv.split(",")
+    for p in parts {
+        if parse_mutation_kind(p) is .Some(k) {
+            out.push(k)
+        }
+    }
+    out
+}
+
+/// Builds a JSON-RPC 2.0 success response line.
+priv fn rpc_ok(id_raw: str, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result_json}\n"
+}
+
+/// Builds a JSON-RPC 2.0 error response line.
+priv fn rpc_err(id_raw: str, code: i64, message: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id_raw)
+    out.push_str(",\"error\":{\"code\":")
+    out.push_i64(code)
+    out.push_str(",\"message\":")
+    std.json.push_str(mut out, message)
+    out.push_str("}}\n")
+    out.to_str() ?? ""
+}
+
+/// Builds an MCP `tools/call` text content result.
+priv fn mcp_tool_result(id_raw: str, text: str, is_error: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 128)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id_raw)
+    out.push_str(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":")
+    std.json.push_str(mut out, text)
+    out.push_str("}],\"isError\":")
+    out.push_str(if is_error { "true" } else { "false" })
+    out.push_str("}}\n")
+    out.to_str() ?? ""
+}
+
+/// Returns the static MCP `tools/list` payload describing `lancet_list` and `lancet_run`.
+pub fn mcp_tools_list_json() -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("{\"tools\":[")
+    out.push_str("{\"name\":\"lancet_list\",\"description\":\"Scan a Blood project and list all candidate source mutations without modifying files or running tests.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{")
+    out.push_str("\"path\":{\"type\":\"string\",\"description\":\"Path to the Blood package or workspace root (default: .)\"},")
+    out.push_str("\"file\":{\"type\":\"string\",\"description\":\"Optional substring filter for source file paths\"},")
+    out.push_str("\"fn_filter\":{\"type\":\"string\",\"description\":\"Optional substring filter for function names\"},")
+    out.push_str("\"kinds\":{\"type\":\"string\",\"description\":\"Optional comma-separated mutation kinds: boundary,negate,range,logic,bool,arith,not\"},")
+    out.push_str("\"limit\":{\"type\":\"integer\",\"description\":\"Optional maximum number of mutants to list\"},")
+    out.push_str("\"only_diff\":{\"type\":\"boolean\",\"description\":\"Only scan git-modified files\"}")
+    out.push_str("},\"required\":[\"path\"]}},")
+    out.push_str("{\"name\":\"lancet_run\",\"description\":\"Run incremental mutation testing on a Blood project inside an isolated shadow workspace and return the mutation score and surviving mutants (bugs your tests missed).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{")
+    out.push_str("\"path\":{\"type\":\"string\",\"description\":\"Path to the Blood package or workspace root\"},")
+    out.push_str("\"file\":{\"type\":\"string\",\"description\":\"Optional substring filter for source file paths\"},")
+    out.push_str("\"fn_filter\":{\"type\":\"string\",\"description\":\"Optional substring filter for function names\"},")
+    out.push_str("\"kinds\":{\"type\":\"string\",\"description\":\"Optional comma-separated mutation kinds: boundary,negate,range,logic,bool,arith,not\"},")
+    out.push_str("\"limit\":{\"type\":\"integer\",\"description\":\"Optional maximum number of mutants to execute\"},")
+    out.push_str("\"max_per_fn\":{\"type\":\"integer\",\"description\":\"Optional cap on mutants per function\"},")
+    out.push_str("\"timeout_sec\":{\"type\":\"integer\",\"description\":\"Per-mutant test timeout in seconds (default: 15)\"},")
+    out.push_str("\"only_diff\":{\"type\":\"boolean\",\"description\":\"Only mutate git-modified files\"}")
+    out.push_str("},\"required\":[\"path\"]}}")
+    out.push_str("]}")
+    out.to_str() ?? ""
+}
+
+/// Processes one JSON-RPC 2.0 request line for the Lancet MCP server.
+/// Returns `.None` for notifications that expect no reply.
+pub fn handle_mcp_request(
+    line: str,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return .None }
+
+    let raw = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(raw.view_of())
+    let id_raw = extract_jsonrpc_id(cur)
+
+    let method_res = try cur.opt_str("method")
+    let .Ok(.Some(method)) = method_res else {
+        return .Some(rpc_err(id_raw, -32600, "invalid JSON-RPC request: missing method"))
+    }
+
+    if method == "notifications/initialized" || method == "notifications/cancelled" {
+        return .None
+    }
+
+    if method == "ping" {
+        return .Some(rpc_ok(id_raw, "{}"))
+    }
+
+    if method == "initialize" {
+        let init_res = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"lancet\",\"version\":\"$VERSION\"}}"
+        return .Some(rpc_ok(id_raw, init_res))
+    }
+
+    if method == "tools/list" {
+        return .Some(rpc_ok(id_raw, mcp_tools_list_json()))
+    }
+
+    if method == "tools/call" {
+        let params_res = try cur.opt_field("params")
+        let .Ok(.Some(params)) = params_res else {
+            return .Some(rpc_err(id_raw, -32602, "missing params"))
+        }
+        let tool_name = params.str_or("name", "") ?? ""
+        let args_opt = (try params.opt_field("arguments")).ok() ?? .None
+
+        let path = match args_opt {
+            .Some(a) => a.str_or("path", ".") ?? "."
+            .None => "."
+        }
+        let file_filter = match args_opt {
+            .Some(a) => a.str_or("file", "") ?? ""
+            .None => ""
+        }
+        let fn_filter = match args_opt {
+            .Some(a) => a.str_or("fn_filter", "") ?? ""
+            .None => ""
+        }
+        let kinds_csv = match args_opt {
+            .Some(a) => a.str_or("kinds", "") ?? ""
+            .None => ""
+        }
+        let limit = match args_opt {
+            .Some(a) => a.u64_or("limit", 0) ?? 0
+            .None => 0
+        }
+        let max_per_fn = match args_opt {
+            .Some(a) => a.u64_or("max_per_fn", 0) ?? 0
+            .None => 0
+        }
+        let timeout_sec = match args_opt {
+            .Some(a) => a.u64_or("timeout_sec", 15) ?? 15
+            .None => 15
+        }
+        let only_diff = match args_opt {
+            .Some(a) => a.bool_or("only_diff", false) ?? false
+            .None => false
+        }
+
+        let cfg = RunConfig {
+            root: path
+            file_filter
+            fn_filter
+            kinds: parse_kinds_csv(kinds_csv)
+            limit
+            max_per_fn
+            timeout_sec
+            only_diff
+            format: .Json
+            color: false
+            quiet_progress: true
+        }
+
+        if tool_name == "lancet_list" {
+            let res = try {
+                let abs_root = std.sys.Fs.resolve(cfg.root)?
+                let resolved_cfg = RunConfig { root: abs_root.clone(), ..cfg }
+                let (mutants, _) = plan_project_mutants(resolved_cfg)?
+                format_list_json(abs_root, mutants.view_of())
+            } catch {
+                LancetError { message } => return .Some(mcp_tool_result(id_raw, message, true))
+                std.sys.IoError { path, kind } => return .Some(mcp_tool_result(id_raw, "io error on $path: $kind", true))
+                std.Malformed { .. } => return .Some(mcp_tool_result(id_raw, "invalid UTF-8 in source file", true))
+            }
+            return .Some(mcp_tool_result(id_raw, res, false))
+        }
+
+        if tool_name == "lancet_run" {
+            let res = try {
+                let summary = run_mutations(cfg)?
+                format_run_json(summary)
+            } catch {
+                LancetError { message } => return .Some(mcp_tool_result(id_raw, message, true))
+                std.sys.IoError { path, kind } => return .Some(mcp_tool_result(id_raw, "io error on $path: $kind", true))
+                std.Malformed { .. } => return .Some(mcp_tool_result(id_raw, "invalid UTF-8 in source file", true))
+            }
+            return .Some(mcp_tool_result(id_raw, res, false))
+        }
+
+        return .Some(rpc_err(id_raw, -32601, "unknown tool: $tool_name"))
+    }
+
+    .Some(rpc_err(id_raw, -32601, "method not found: $method"))
+}
+
+/// Runs the newline-delimited JSON-RPC 2.0 MCP server on stdin/stdout.
+pub fn serve_mcp() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let reader = std.io.StdinLineReader.new(std.io.Options {})
+    while true {
+        let next_opt = try {
+            reader.next_line()?
+        } catch {
+            std.sys.IoError { .. } => return 1
+            std.Malformed { .. } => return 1
+            std.io.TooLong { .. } => return 1
+        }
+        match next_opt {
+            .Some(line) => {
+                if handle_mcp_request(line) is .Some(reply) {
+                    let ok = try {
+                        std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(reply).view_of())?
+                    } catch {
+                        std.sys.IoError { .. } => return 1
+                    }
+                    if !ok { return 0 }
+                }
+            }
+            .None => break
+        }
+    }
+    0
+}

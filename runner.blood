@@ -1,0 +1,390 @@
+namespace lancet
+
+/// Recursively copies a Blood project tree into an isolated shadow workspace,
+/// skipping build artifacts and version-control directories.
+priv fn copy_project_tree(
+    src_root: str,
+    dst_root: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dst_root)?
+    let entries = std.sys.Fs.list(src_root)?
+    let copy_opts = std.sys.CopyOptions {}
+    for e in entries {
+        let src_path = std.path.join(src_root, e.name)
+        let dst_path = std.path.join(dst_root, e.name)
+        match e.kind {
+            .Dir => {
+                if !should_skip_dir(e.name) {
+                    copy_project_tree(src_path, dst_path)?
+                }
+            }
+            .File => {
+                let _ = std.sys.Fs.copy_file_with(src_path, dst_path, copy_opts)?
+            }
+            _ => ()
+        }
+    }
+}
+
+/// Extracts exit code from `std.sys.Exit` (returns 255 for signals/unknown).
+priv fn exit_code_u8(st: std.sys.Exit) -> u8 {
+    match st {
+        .Code { code } => code
+        .Signal { .. } => 128
+        .Unknown => 255
+    }
+}
+
+/// Finds the start of the JSON object in stdout (skipping any leading non-JSON lines).
+priv fn find_json_object(text: str) -> str {
+    let trimmed = text.trim()
+    if trimmed.starts_with("{") { return trimmed }
+    let pos = trimmed.find("{") ?? trimmed.len()
+    if pos >= trimmed.len() { return "" }
+    let bytes = std.bytes.of_str(trimmed)
+    let b = std.bytes.Bytes.with_capacity(bytes.len() - pos)
+    b.push_bytes(bytes.view_of()[pos..bytes.len()])
+    b.to_str() ?? ""
+}
+
+/// Parses `blood test --json` output into `(outcome, killed_by, detail)`.
+pub fn classify_blood_test_output(
+    exit_code: u8,
+    timed_out: bool,
+    stdout: str,
+    stderr: str,
+) -> (Outcome, str, str) {
+    if timed_out {
+        return (.Timeout, "", "exceeded per-mutant timeout")
+    }
+
+    let json_str = find_json_object(stdout)
+    if !json_str.is_empty() {
+        let raw = std.bytes.of_str(json_str)
+        let cur = std.json.Cursor.new(raw.view_of())
+
+        // Check for compiler diagnostics or refusal
+        let diag_res = try cur.opt_field("diagnostics")
+        if diag_res is .Ok(.Some(_)) {
+            return (.CompileError, "", "compiler rejected mutant")
+        }
+        let err_res = try cur.opt_str("error")
+        if err_res is .Ok(.Some(err_code)) {
+            if !err_code.is_empty() {
+                let msg = cur.str_or("message", err_code) ?? err_code
+                return (.CompileError, "", msg)
+            }
+        }
+
+        let picked = cur.u64_or("picked", 0) ?? 0
+        let failed = cur.u64_or("failed", 0) ?? 0
+        let refused = cur.u64_or("refused", 0) ?? 0
+        let ok = cur.bool_or("ok", false) ?? false
+
+        if refused > 0 && failed == 0 {
+            return (.CompileError, "", "mutant refused by checker")
+        }
+
+        // Inspect choices for failing/timed-out test name and detail
+        let killed_by = ""
+        let detail = ""
+        let saw_timeout = false
+        let choices_res = try cur.opt_field("choices")
+        if choices_res is .Ok(.Some(choices_cur)) {
+            let iter = choices_cur
+            while true {
+                let next_res = try iter.next_elem()
+                let .Ok(opt_elem) = next_res else { break }
+                let .Some(elem) = opt_elem else { break }
+                let tname = elem.str_or("name", "") ?? ""
+                let obs_res = try elem.opt_field("observation")
+                if obs_res is .Ok(.Some(obs)) {
+                    let stop = obs.str_or("stop", "") ?? ""
+                    let det = obs.str_or("detail", "") ?? ""
+                    if stop == "Timeout" || det.contains("timeout") || det.contains("timed out") {
+                        saw_timeout = true
+                        if killed_by.is_empty() { killed_by = tname.clone() }
+                        if detail.is_empty() { detail = det }
+                    } else if stop != "Complete" && !stop.is_empty() {
+                        if killed_by.is_empty() { killed_by = tname.clone() }
+                        if detail.is_empty() {
+                            detail = if !det.is_empty() { det } else { stop }
+                        }
+                    }
+                }
+            }
+        }
+
+        if saw_timeout {
+            return (.Timeout, killed_by, detail)
+        }
+        if failed > 0 {
+            return (.Killed, killed_by, detail)
+        }
+        if picked == 0 {
+            if exit_code == 0 || exit_code == 2 {
+                return (.Uncovered, "", "no tests reach this file")
+            }
+            return (.CompileError, "", "mutant failed to check")
+        }
+        if ok && exit_code == 0 {
+            return (.Survived, "", "")
+        }
+        if exit_code != 0 {
+            return (.Killed, killed_by, detail)
+        }
+    }
+
+    // Fallback classification when JSON was not emitted (e.g., syntax/check error on stderr)
+    if stderr.contains("[load]") || stderr.contains("[check]") || stderr.contains("rejected") ||
+        stderr.contains("syntax_error") || stderr.contains("type_mismatch") ||
+        stdout.contains("rejected") {
+        return (.CompileError, "", "compiler rejected mutant")
+    }
+    if exit_code == 0 {
+        return (.Survived, "", "")
+    }
+    if exit_code == 2 && (stderr.contains("0 tests") || stderr.contains("no tests")) {
+        return (.Uncovered, "", "no tests matched")
+    }
+    (.Killed, "", "test process exited non-zero")
+}
+
+/// Runs `blood --db <store_dir> test --json` to verify baseline passes and warm the incremental store.
+priv fn warm_shadow_store(
+    work_dir: str,
+    store_dir: str,
+    timeout_sec: u64,
+    engine: str,
+) -> u64 needs { std.sys.Process } fails { std.sys.IoError, LancetError } {
+    let start_ns = std.perf.now_ns()
+    let cmd = std.sys.command("blood")
+    std.sys.arg(mut cmd, "--db")
+    std.sys.arg(mut cmd, store_dir)
+    std.sys.arg(mut cmd, "test")
+    std.sys.arg(mut cmd, "--json")
+    if timeout_sec > 0 {
+        let ts = ""
+        std.text.push_u64(mut ts, timeout_sec)
+        std.sys.arg(mut cmd, "--timeout")
+        std.sys.arg(mut cmd, ts)
+    }
+    if !engine.is_empty() {
+        std.sys.arg(mut cmd, "--engine")
+        std.sys.arg(mut cmd, engine)
+    }
+    cmd.cwd = work_dir.clone()
+    let out = std.sys.Process.run_status(cmd)?
+    let code = exit_code_u8(out.status)
+    if out.timed_out {
+        fail LancetError { message: "baseline test suite timed out" }
+    }
+    if code != 0 {
+        // Check if there are simply 0 tests vs failing tests
+        let snippet = if !out.stderr.trim().is_empty() { out.stderr.trim() } else { out.stdout.trim() }
+        fail LancetError {
+            message: "baseline `blood test` failed (exit $code): $snippet"
+        }
+    }
+    (std.perf.now_ns() - start_ns) / 1_000_000
+}
+
+/// Executes a single mutant inside the warmed shadow workspace, always restoring the original file.
+priv fn execute_mutant(
+    work_dir: str,
+    store_dir: str,
+    m: Mutant,
+    orig_src: str,
+    timeout_sec: u64,
+    engine: str,
+) -> MutantResult needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let target_path = std.path.join(work_dir, m.file)
+    let mutated_src = apply_mutant(orig_src, m)
+
+    let start_ns = std.perf.now_ns()
+    std.sys.write_text(target_path, mutated_src)?
+
+    let cmd = std.sys.command("blood")
+    std.sys.arg(mut cmd, "--db")
+    std.sys.arg(mut cmd, store_dir)
+    std.sys.arg(mut cmd, "test")
+    std.sys.arg(mut cmd, "--fail-fast")
+    std.sys.arg(mut cmd, "--json")
+    if timeout_sec > 0 {
+        let ts = ""
+        std.text.push_u64(mut ts, timeout_sec)
+        std.sys.arg(mut cmd, "--timeout")
+        std.sys.arg(mut cmd, ts)
+        // Hard process-level watchdog slightly above blood's per-test timeout
+        cmd.timeout_ns = (timeout_sec + 10) * 1_000_000_000
+    }
+    if !engine.is_empty() {
+        std.sys.arg(mut cmd, "--engine")
+        std.sys.arg(mut cmd, engine)
+    }
+    std.sys.arg(mut cmd, m.file)
+    cmd.cwd = work_dir.clone()
+
+    let run_res = try std.sys.Process.run_status(cmd)
+
+    // Always restore the original file before inspecting results
+    std.sys.write_text(target_path, orig_src)?
+
+    let elapsed_ms = (std.perf.now_ns() - start_ns) / 1_000_000
+    match run_res {
+        .Ok(out) => {
+            let code = exit_code_u8(out.status)
+            let (outcome, killed_by, detail) = classify_blood_test_output(
+                code,
+                out.timed_out,
+                out.stdout,
+                out.stderr,
+            )
+            MutantResult { mutant: m.clone(), outcome, elapsed_ms, killed_by, detail }
+        }
+        .Err(io_err) => {
+            MutantResult {
+                mutant: m.clone()
+                outcome: .CompileError
+                elapsed_ms
+                killed_by: ""
+                detail: "failed to run blood test: $io_err"
+            }
+        }
+    }
+}
+
+/// Prints a compact live progress line to stderr.
+priv fn emit_progress(
+    done: u64,
+    total: u64,
+    killed: u64,
+    survived: u64,
+    unviable: u64,
+    m: Mutant,
+) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(
+        "  [$done/$total] killed=$killed survived=$survived unviable=$unviable  ${m.file}:${m.line} (${m.fn_name})"
+    )
+}
+
+/// Runs the complete mutation-testing pipeline in an isolated shadow workspace.
+pub fn run_mutations(
+    cfg: RunConfig,
+) -> RunSummary needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, LancetError } {
+    let total_start_ns = std.perf.now_ns()
+    let abs_root = std.sys.Fs.resolve(cfg.root)?
+    let resolved_cfg = RunConfig { root: abs_root.clone(), ..cfg.clone() }
+
+    let (mutants, sources) = plan_project_mutants(resolved_cfg)?
+    let total_planned = mutants.len()
+
+    if total_planned == 0 {
+        return RunSummary {
+            root: abs_root
+            total_planned: 0
+            killed: 0
+            survived: 0
+            unviable: 0
+            timed_out: 0
+            uncovered: 0
+            elapsed_ms: (std.perf.now_ns() - total_start_ns) / 1_000_000
+            baseline_ms: 0
+            results: []
+        }
+    }
+
+    // Create isolated temporary directory with shadow workspace + warm store
+    let tmp = std.r#test.TempDir.with_prefix("lancet-")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+
+    let work_dir = tmp.join("work")?
+    let store_dir = tmp.join("store")?
+    copy_project_tree(abs_root, work_dir)?
+    std.sys.Fs.make_dir_all(store_dir)?
+
+    let show_progress = !cfg.quiet_progress && cfg.format == .Text
+    if show_progress {
+        std.sys.Stdio.eprintln("lancet: warming incremental store & checking baseline ($total_planned mutants planned)...")
+    }
+
+    let baseline_ms = warm_shadow_store(work_dir, store_dir, cfg.timeout_sec, cfg.engine)?
+    if show_progress {
+        std.sys.Stdio.eprintln("lancet: baseline passed in ${baseline_ms}ms")
+    }
+
+    // Pre-check per-file test reachability so uncovered files don't waste runs
+    let file_test_counts: Map<str, u64> = Map.new()
+    if cfg.skip_uncovered {
+        let checked_files: Set<str> = Set.new()
+        for m in mutants {
+            if !checked_files.contains(m.file) {
+                let _ = checked_files.insert(m.file.clone())
+                if count_tests_for_file(work_dir, store_dir, m.file) is .Some(cnt) {
+                    file_test_counts.insert(m.file.clone(), cnt)
+                }
+            }
+        }
+    }
+
+    let results: Vec<MutantResult> = []
+    let killed: u64 = 0
+    let survived: u64 = 0
+    let unviable: u64 = 0
+    let timed_out: u64 = 0
+    let uncovered: u64 = 0
+    let idx: u64 = 0
+
+    for m in mutants {
+        idx += 1
+        let file_tests = file_test_counts.lookup(m.file) ?? 1
+        if cfg.skip_uncovered && file_tests == 0 {
+            uncovered += 1
+            results.push(MutantResult {
+                mutant: m.clone()
+                outcome: .Uncovered
+                elapsed_ms: 0
+                killed_by: ""
+                detail: "no reachable tests for ${m.file}"
+            })
+            continue
+        }
+
+        let orig_src = sources.lookup(m.file) ?? ""
+        let res = execute_mutant(
+            work_dir,
+            store_dir,
+            m,
+            orig_src,
+            cfg.timeout_sec,
+            cfg.engine,
+        )?
+
+        match res.outcome {
+            .Killed => killed += 1
+            .Survived => survived += 1
+            .CompileError => unviable += 1
+            .Timeout => timed_out += 1
+            .Uncovered => uncovered += 1
+        }
+        results.push(res)
+
+        if show_progress {
+            emit_progress(idx, total_planned, killed + timed_out, survived, unviable, m)
+        }
+    }
+
+    let elapsed_ms = (std.perf.now_ns() - total_start_ns) / 1_000_000
+    RunSummary {
+        root: abs_root
+        total_planned
+        killed
+        survived
+        unviable
+        timed_out
+        uncovered
+        elapsed_ms
+        baseline_ms
+        results
+    }
+}

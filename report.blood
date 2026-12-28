@@ -1,0 +1,326 @@
+namespace lancet
+
+priv fn ansi(color: bool, code: str) -> str {
+    if color { code.clone() } else { "" }
+}
+
+/// Formats tenths-of-a-percent (e.g. 875 -> "87.5%").
+pub fn format_score(tenths: u64) -> str {
+    let whole = tenths / 10
+    let frac = tenths % 10
+    let out = ""
+    std.text.push_u64(mut out, whole)
+    out.push(".")
+    std.text.push_u64(mut out, frac)
+    out.push("%")
+    out
+}
+
+/// Renders a 20-cell visual score bar.
+priv fn render_score_bar(pct: u64, color: bool) -> str {
+    let filled = (pct * 20) / 100
+    let bar_color = if pct >= 80 { ansi(color, "\x1b[32m") }
+        else if pct >= 50 { ansi(color, "\x1b[33m") }
+        else { ansi(color, "\x1b[31m") }
+    let dim = ansi(color, "\x1b[2m")
+    let reset = ansi(color, "\x1b[0m")
+
+    let out = "["
+    out.push(bar_color)
+    for _ in 0..filled {
+        out.push("#")
+    }
+    out.push(reset)
+    out.push(dim)
+    for _ in filled..20 {
+        out.push("-")
+    }
+    out.push(reset)
+    out.push("]")
+    out
+}
+
+/// Encodes a single `Mutant` as a JSON object into `out`.
+priv fn push_mutant_json(mut out: std.bytes.Bytes, m: Mutant) {
+    out.push_str("{\"id\":")
+    out.push_u64(m.id)
+    out.push_str(",\"file\":")
+    std.json.push_str(mut out, m.file)
+    out.push_str(",\"fn\":")
+    std.json.push_str(mut out, m.fn_name)
+    out.push_str(",\"line\":")
+    out.push_u64(m.line)
+    out.push_str(",\"col\":")
+    out.push_u64(m.col)
+    out.push_str(",\"kind\":")
+    std.json.push_str(mut out, m.kind.slug())
+    out.push_str(",\"original\":")
+    std.json.push_str(mut out, m.original)
+    out.push_str(",\"replacement\":")
+    std.json.push_str(mut out, m.replacement)
+    out.push_str(",\"line_text\":")
+    std.json.push_str(mut out, m.line_text)
+    out.push_str(",\"mutated_line_text\":")
+    std.json.push_str(mut out, m.mutated_line_text)
+    out.push_str("}")
+}
+
+/// Encodes a single `MutantResult` as a JSON object into `out`.
+priv fn push_result_json(mut out: std.bytes.Bytes, r: MutantResult) {
+    out.push_str("{\"id\":")
+    out.push_u64(r.mutant.id)
+    out.push_str(",\"outcome\":")
+    std.json.push_str(mut out, r.outcome.label())
+    out.push_str(",\"elapsed_ms\":")
+    out.push_u64(r.elapsed_ms)
+    out.push_str(",\"file\":")
+    std.json.push_str(mut out, r.mutant.file)
+    out.push_str(",\"fn\":")
+    std.json.push_str(mut out, r.mutant.fn_name)
+    out.push_str(",\"line\":")
+    out.push_u64(r.mutant.line)
+    out.push_str(",\"col\":")
+    out.push_u64(r.mutant.col)
+    out.push_str(",\"kind\":")
+    std.json.push_str(mut out, r.mutant.kind.slug())
+    out.push_str(",\"original\":")
+    std.json.push_str(mut out, r.mutant.original)
+    out.push_str(",\"replacement\":")
+    std.json.push_str(mut out, r.mutant.replacement)
+    out.push_str(",\"line_text\":")
+    std.json.push_str(mut out, r.mutant.line_text)
+    out.push_str(",\"mutated_line_text\":")
+    std.json.push_str(mut out, r.mutant.mutated_line_text)
+    out.push_str(",\"killed_by\":")
+    std.json.push_str(mut out, r.killed_by)
+    out.push_str(",\"detail\":")
+    std.json.push_str(mut out, r.detail)
+    out.push_str("}")
+}
+
+/// Formats `lancet list` output as human-readable ANSI text.
+pub fn format_list_text(root: str, mutants: [Mutant], color: bool) -> str {
+    let bold = ansi(color, "\x1b[1m")
+    let cyan = ansi(color, "\x1b[36m")
+    let yellow = ansi(color, "\x1b[33m")
+    let dim = ansi(color, "\x1b[2m")
+    let reset = ansi(color, "\x1b[0m")
+
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("${bold}lancet v$VERSION${reset} ${dim}— candidate mutants in $root${reset}\n\n")
+    if mutants.len() == 0 {
+        out.push_str("No candidate mutants found.\n")
+        return out.to_str() ?? ""
+    }
+
+    for m in mutants {
+        let repl_disp = if m.replacement.is_empty() { "<remove>" } else { m.replacement }
+        out.push_str("  ${dim}#${m.id}${reset} ${cyan}${m.file}:${m.line}:${m.col}${reset} ")
+        out.push_str("${bold}${m.fn_name}${reset} ${yellow}[${m.kind.slug()}]${reset} ")
+        out.push_str("`${m.original}` -> `${repl_disp}`\n")
+    }
+    out.push_str("\n${bold}Total:${reset} ${mutants.len()} candidate mutants\n")
+    out.to_str() ?? ""
+}
+
+/// Formats `lancet list` output as JSON.
+pub fn format_list_json(root: str, mutants: [Mutant]) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("{\"tool\":\"lancet\",\"version\":")
+    std.json.push_str(mut out, VERSION)
+    out.push_str(",\"root\":")
+    std.json.push_str(mut out, root)
+    out.push_str(",\"count\":")
+    out.push_u64(mutants.len())
+    out.push_str(",\"mutants\":[")
+    let first = true
+    for m in mutants {
+        if !first { out.push_str(",") }
+        first = false
+        push_mutant_json(mut out, m)
+    }
+    out.push_str("]}\n")
+    out.to_str() ?? ""
+}
+
+/// Per-file breakdown counts.
+@derive(Copy)
+priv struct FileStats {
+    killed: u64 = 0
+    survived: u64 = 0
+    unviable: u64 = 0
+    timed_out: u64 = 0
+    uncovered: u64 = 0
+}
+
+priv fn collect_file_stats(results: [MutantResult]) -> (Vec<str>, Map<str, FileStats>) {
+    let order: Vec<str> = []
+    let stats: Map<str, FileStats> = Map.new()
+    for r in results {
+        let f = r.mutant.file
+        let cur = match stats.lookup(f) {
+            .Some(st) => st
+            .None => {
+                order.push(f.clone())
+                FileStats {}
+            }
+        }
+        let next = match r.outcome {
+            .Killed => FileStats { killed: cur.killed + 1, ..cur }
+            .Survived => FileStats { survived: cur.survived + 1, ..cur }
+            .CompileError => FileStats { unviable: cur.unviable + 1, ..cur }
+            .Timeout => FileStats { timed_out: cur.timed_out + 1, ..cur }
+            .Uncovered => FileStats { uncovered: cur.uncovered + 1, ..cur }
+        }
+        stats.insert(f.clone(), next)
+    }
+    (order, stats)
+}
+
+/// Formats a complete mutation run as a rich ANSI terminal report.
+pub fn format_run_text(s: RunSummary, cfg: RunConfig) -> str {
+    let c = cfg.color
+    let bold = ansi(c, "\x1b[1m")
+    let red = ansi(c, "\x1b[31m")
+    let green = ansi(c, "\x1b[32m")
+    let yellow = ansi(c, "\x1b[33m")
+    let cyan = ansi(c, "\x1b[36m")
+    let dim = ansi(c, "\x1b[2m")
+    let reset = ansi(c, "\x1b[0m")
+
+    let out = std.bytes.Bytes.with_capacity(2048)
+    let pct = s.score_pct()
+    let score_str = format_score(s.score_tenths())
+    let bar = render_score_bar(pct, c)
+    let caught = s.killed + s.timed_out
+    let tested = caught + s.survived
+
+    out.push_str("\n${bold}lancet v$VERSION${reset} ${dim}— Blood Incremental Mutation Report${reset}\n")
+    out.push_str("${dim}Target:${reset} ${s.root}\n\n")
+    out.push_str("  ${bold}Mutation Score:${reset} $bar ${bold}$score_str${reset} ($caught/$tested caught)\n")
+    out.push_str("  ${green}Killed:${reset} ${s.killed}  ")
+    out.push_str("${yellow}Timeout:${reset} ${s.timed_out}  ")
+    out.push_str("${red}Survived:${reset} ${s.survived}  ")
+    out.push_str("${dim}Unviable:${reset} ${s.unviable}  ")
+    out.push_str("${dim}Uncovered:${reset} ${s.uncovered}\n")
+    out.push_str("  ${dim}Time: ${s.elapsed_ms}ms total (baseline ${s.baseline_ms}ms)${reset}\n")
+
+    // Per-file breakdown
+    let (file_order, file_stats) = collect_file_stats(s.results.view_of())
+    if file_order.len() > 0 {
+        out.push_str("\n${bold}Per-file summary:${reset}\n")
+        for f in file_order {
+            let st = file_stats.lookup(f) ?? FileStats {}
+            let fc = st.killed + st.timed_out
+            let fd = fc + st.survived
+            let ftenths = if fd == 0 { 1000 } else { (fc * 1000) / fd }
+            let fscore = format_score(ftenths)
+            out.push_str("  ${cyan}$f${reset}  score=${bold}$fscore${reset}  killed=${st.killed}  survived=${st.survived}  unviable=${st.unviable}  uncovered=${st.uncovered}\n")
+        }
+    }
+
+    // Surviving mutants with inline unified-style diff
+    if s.survived > 0 {
+        out.push_str("\n${bold}${red}Surviving Mutants (${s.survived}) — missed by tests:${reset}\n")
+        for r in s.results {
+            if r.outcome != .Survived { continue }
+            let m = r.mutant
+            let repl_disp = if m.replacement.is_empty() { "<remove>" } else { m.replacement }
+            out.push_str("\n  ${bold}#${m.id}${reset} ${cyan}${m.file}:${m.line}:${m.col}${reset} in ${bold}${m.fn_name}${reset} ${yellow}[${m.kind.slug()}]${reset} `${m.original}` -> `${repl_disp}`\n")
+            out.push_str("    ${red}- ${m.line_text}${reset}\n")
+            out.push_str("    ${green}+ ${m.mutated_line_text}${reset}\n")
+        }
+    } else if tested > 0 {
+        out.push_str("\n${green}${bold}All $tested viable mutants were caught!${reset}\n")
+    }
+
+    // Optional killed list
+    if cfg.show_killed && caught > 0 {
+        out.push_str("\n${bold}${green}Caught Mutants ($caught):${reset}\n")
+        for r in s.results {
+            if r.outcome != .Killed && r.outcome != .Timeout { continue }
+            let m = r.mutant
+            let by = if r.killed_by.is_empty() { r.outcome.label() } else { r.killed_by }
+            out.push_str("  ${dim}#${m.id}${reset} ${m.file}:${m.line} ${m.fn_name} [${m.kind.slug()}] -> $by (${r.elapsed_ms}ms)\n")
+        }
+    }
+
+    out.push_str("\n")
+    out.to_str() ?? ""
+}
+
+/// Formats a complete mutation run as machine-readable JSON.
+pub fn format_run_json(s: RunSummary) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("{\"tool\":\"lancet\",\"version\":")
+    std.json.push_str(mut out, VERSION)
+    out.push_str(",\"root\":")
+    std.json.push_str(mut out, s.root)
+    out.push_str(",\"score_pct\":")
+    out.push_u64(s.score_pct())
+    out.push_str(",\"score_display\":")
+    std.json.push_str(mut out, format_score(s.score_tenths()))
+    out.push_str(",\"total_planned\":")
+    out.push_u64(s.total_planned)
+    out.push_str(",\"killed\":")
+    out.push_u64(s.killed)
+    out.push_str(",\"timed_out\":")
+    out.push_u64(s.timed_out)
+    out.push_str(",\"survived\":")
+    out.push_u64(s.survived)
+    out.push_str(",\"unviable\":")
+    out.push_u64(s.unviable)
+    out.push_str(",\"uncovered\":")
+    out.push_u64(s.uncovered)
+    out.push_str(",\"baseline_ms\":")
+    out.push_u64(s.baseline_ms)
+    out.push_str(",\"elapsed_ms\":")
+    out.push_u64(s.elapsed_ms)
+
+    out.push_str(",\"survivors\":[")
+    let first_s = true
+    for r in s.results {
+        if r.outcome != .Survived { continue }
+        if !first_s { out.push_str(",") }
+        first_s = false
+        push_result_json(mut out, r)
+    }
+    out.push_str("],\"results\":[")
+    let first_r = true
+    for r in s.results {
+        if !first_r { out.push_str(",") }
+        first_r = false
+        push_result_json(mut out, r)
+    }
+    out.push_str("]}\n")
+    out.to_str() ?? ""
+}
+
+/// Formats a complete mutation run as Markdown (ideal for PR comments and CI summaries).
+pub fn format_run_markdown(s: RunSummary) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048)
+    let score_str = format_score(s.score_tenths())
+    let caught = s.killed + s.timed_out
+    let tested = caught + s.survived
+
+    out.push_str("## Lancet Mutation Report — **$score_str** ($caught/$tested caught)\n\n")
+    out.push_str("| Metric | Count |\n|---|---:|\n")
+    out.push_str("| Killed | ${s.killed} |\n")
+    out.push_str("| Timeout | ${s.timed_out} |\n")
+    out.push_str("| Survived | ${s.survived} |\n")
+    out.push_str("| Unviable | ${s.unviable} |\n")
+    out.push_str("| Uncovered | ${s.uncovered} |\n")
+    out.push_str("| Total Time | ${s.elapsed_ms}ms (baseline ${s.baseline_ms}ms) |\n")
+
+    if s.survived > 0 {
+        out.push_str("\n### Surviving Mutants\n")
+        for r in s.results {
+            if r.outcome != .Survived { continue }
+            let m = r.mutant
+            let repl_disp = if m.replacement.is_empty() { "<remove>" } else { m.replacement }
+            out.push_str("\n- **#${m.id}** `${m.file}:${m.line}:${m.col}` in `${m.fn_name}` (`${m.kind.slug()}`: `${m.original}` -> `${repl_disp}`)\n")
+            out.push_str("```diff\n- ${m.line_text}\n+ ${m.mutated_line_text}\n```\n")
+        }
+    }
+    out.to_str() ?? ""
+}

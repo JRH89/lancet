@@ -1,0 +1,274 @@
+namespace lancet
+
+test "lexer skips comments and string contents while preserving operators" {
+    let src = "// a < b && true\npub fn f(x: u64) -> bool {\n    let s = \"x < 10 && false\"\n    x <= 10 && !false\n}\n"
+    let toks = tokenize(src)
+    let saw_comment = false
+    let saw_str = false
+    let saw_lte = false
+    let saw_and = false
+    let saw_bang = false
+    for t in toks {
+        if t.kind == .Comment { saw_comment = true }
+        if t.kind == .StringLit { saw_str = true }
+        if t.kind == .LtEq { saw_lte = true }
+        if t.kind == .AndAnd { saw_and = true }
+        if t.kind == .Bang { saw_bang = true }
+    }
+    assert saw_comment
+    assert saw_str
+    assert saw_lte
+    assert saw_and
+    assert saw_bang
+}
+
+test "lexer handles raw strings, raw identifiers, and char literals" {
+    let src = "let a = r\"<=>\"\nlet b = std.r#test.TempDir\nlet c = '\\n'\n"
+    let toks = tokenize(src)
+    let saw_raw_str = false
+    let saw_raw_ident = false
+    let saw_char = false
+    for t in toks {
+        if t.kind == .StringLit && t.text == "r\"<=>\"" { saw_raw_str = true }
+        if t.kind == .Ident && t.text == "r#test" { saw_raw_ident = true }
+        if t.kind == .CharLit && t.text == "'\\n'" { saw_char = true }
+    }
+    assert saw_raw_str
+    assert saw_raw_ident
+    assert saw_char
+}
+
+test "mutator generates relational, logic, bool, arith, range, and unary-not mutations" {
+    let src = "namespace demo\npub fn check(a: u64, b: u64, flag: bool) -> u64 {\n    let acc: u64 = 0\n    for i in 0..a {\n        if i < b && !flag {\n            acc += 1\n        }\n    }\n    if acc == 0 { return a + b }\n    acc\n}\n"
+    let (mutants, next_id) = plan_mutations("demo.blood", src, [], "", 0, 1)
+    assert next_id == mutants.len() + 1
+    assert mutants.len() >= 8
+
+    let has_range = false
+    let has_boundary = false
+    let has_negate = false
+    let has_logic = false
+    let has_not = false
+    let has_arith = false
+    for m in mutants {
+        assert m.fn_name == "check"
+        if m.kind == .RangeBound && m.original == ".." && m.replacement == "..=" { has_range = true }
+        if m.kind == .RelBoundary && m.original == "<" && m.replacement == "<=" { has_boundary = true }
+        if m.kind == .RelNegate && m.original == "==" && m.replacement == "!=" { has_negate = true }
+        if m.kind == .LogicOp && m.original == "&&" && m.replacement == "||" { has_logic = true }
+        if m.kind == .UnaryNot && m.original == "!" && m.replacement == "" { has_not = true }
+        if m.kind == .ArithOp && m.original == "+=" && m.replacement == "-=" { has_arith = true }
+    }
+    assert has_range
+    assert has_boundary
+    assert has_negate
+    assert has_logic
+    assert has_not
+    assert has_arith
+}
+
+test "mutator never mutates generics, test blocks, unary minus, struct rest, or asserts" {
+    let src = "namespace demo\npub struct Boxed { a: u64, b: u64 }\npub fn make(v: Vec<u64>, m: Map<str, Option<u64>>) -> i64 {\n    let x: i64 = -1\n    let b1 = Boxed { a: 1, b: 2 }\n    let b2 = Boxed { a: 3, ..b1 }\n    assert v.len() >= 0\n    dbg(b2.a + 1)\n    x\n}\ntest \"never mutated\" {\n    assert 1 + 1 == 2\n}\n"
+    let (mutants, _) = plan_mutations("demo.blood", src, [], "", 0, 1)
+    assert mutants.len() == 0
+}
+
+test "apply_mutant splices exact byte span cleanly" {
+    let src = "pub fn gt(a: u64, b: u64) -> bool { a > b }\n"
+    let (mutants, _) = plan_mutations("gt.blood", src, [.RelBoundary], "", 0, 1)
+    assert mutants.len() == 1
+    let patched = apply_mutant(src, mutants[0])
+    assert patched == "pub fn gt(a: u64, b: u64) -> bool { a >= b }\n"
+    assert mutants[0].mutated_line_text == "pub fn gt(a: u64, b: u64) -> bool { a >= b }"
+}
+
+test "mutator honors fn_filter, kind filter, and max_per_fn" {
+    let src = "pub fn alpha(x: u64) -> bool { x < 10 && x > 0 }\npub fn beta(x: u64) -> bool { x == 5 }\n"
+    let (only_beta, _) = plan_mutations("a.blood", src, [], "beta", 0, 1)
+    assert only_beta.len() == 1
+    assert only_beta[0].fn_name == "beta"
+
+    let (capped, _) = plan_mutations("a.blood", src, [], "", 2, 1)
+    let alpha_cnt: u64 = 0
+    for m in capped {
+        if m.fn_name == "alpha" { alpha_cnt += 1 }
+    }
+    assert alpha_cnt == 2
+}
+
+test "classifier distinguishes killed, survived, unviable, timeout, and uncovered" {
+    let killed_json = "{\"ok\":false,\"picked\":2,\"failed\":1,\"refused\":0,\"choices\":[{\"name\":\"demo.checks_bound\",\"observation\":{\"stop\":\"Failed\",\"detail\":\"assertion_failed\"}}]}"
+    let (o1, by1, _) = classify_blood_test_output(1, false, killed_json, "")
+    assert o1 == .Killed
+    assert by1 == "demo.checks_bound"
+
+    let survived_json = "{\"ok\":true,\"picked\":2,\"failed\":0,\"refused\":0,\"choices\":[]}"
+    let (o2, _, _) = classify_blood_test_output(0, false, survived_json, "")
+    assert o2 == .Survived
+
+    let diag_json = "{\"ok\":false,\"diagnostics\":[\"[check] rejected type_mismatch\"]}"
+    let (o3, _, _) = classify_blood_test_output(1, false, diag_json, "")
+    assert o3 == .CompileError
+
+    let (o4, _, _) = classify_blood_test_output(1, true, "", "")
+    assert o4 == .Timeout
+
+    let uncov_json = "{\"ok\":true,\"picked\":0,\"failed\":0,\"refused\":0,\"choices\":[]}"
+    let (o5, _, _) = classify_blood_test_output(2, false, uncov_json, "")
+    assert o5 == .Uncovered
+}
+
+test "CLI argument parser handles subcommands, flags, and errors" {
+    let p1 = parse_args(["run", "myproj", "--file", "math.blood", "--kind", "boundary,logic", "--limit", "10", "--min-score", "80", "--json"], true)?
+    assert p1.cmd == .Run
+    assert p1.cfg.root == "myproj"
+    assert p1.cfg.file_filter == "math.blood"
+    assert p1.cfg.kinds.len() == 2
+    assert p1.cfg.limit == 10
+    assert p1.cfg.min_score == 80
+    assert p1.cfg.format == .Json
+    assert !p1.cfg.color
+
+    let p2 = parse_args(["mcp"], false)?
+    assert p2.cmd == .Mcp
+
+    let bad = try parse_args(["--kind", "bogus"], false)
+    assert bad.is_err()
+}
+
+test "score formatting and reports include expected sections" {
+    let m = Mutant {
+        id: 1
+        file: "math.blood"
+        fn_name: "clamp"
+        line: 3
+        col: 10
+        start: 0
+        end: 1
+        kind: .RelBoundary
+        original: "<"
+        replacement: "<="
+        line_text: "if x < hi { x } else { hi }"
+        mutated_line_text: "if x <= hi { x } else { hi }"
+    }
+    let summary = RunSummary {
+        root: "/tmp/demo"
+        total_planned: 2
+        killed: 1
+        survived: 1
+        unviable: 0
+        timed_out: 0
+        uncovered: 0
+        elapsed_ms: 420
+        baseline_ms: 120
+        results: [
+            MutantResult { mutant: m.clone(), outcome: .Survived, elapsed_ms: 200, killed_by: "", detail: "" },
+            MutantResult { mutant: m, outcome: .Killed, elapsed_ms: 100, killed_by: "demo.t1", detail: "" },
+        ]
+    }
+    assert summary.score_pct() == 50
+    assert format_score(summary.score_tenths()) == "50.0%"
+
+    let with_timeout = RunSummary {
+        root: "/tmp/demo"
+        total_planned: 4
+        killed: 2
+        survived: 1
+        unviable: 0
+        timed_out: 1
+        uncovered: 0
+        elapsed_ms: 500
+        baseline_ms: 100
+        results: []
+    }
+    // (2 + 1) / (2 + 1 + 1) = 75.0% (kills `killed + timed_out` -> `killed - timed_out`)
+    assert with_timeout.score_pct() == 75
+    assert format_score(with_timeout.score_tenths()) == "75.0%"
+
+    assert parse_mutation_kind("boundary") is .Some(.RelBoundary)
+    assert parse_mutation_kind("rel_boundary") is .Some(.RelBoundary)
+    assert parse_mutation_kind("negate") is .Some(.RelNegate)
+    assert parse_mutation_kind("rel_negate") is .Some(.RelNegate)
+    assert parse_mutation_kind("range") is .Some(.RangeBound)
+    assert parse_mutation_kind("range_bound") is .Some(.RangeBound)
+    assert parse_mutation_kind("logic") is .Some(.LogicOp)
+    assert parse_mutation_kind("logic_op") is .Some(.LogicOp)
+    assert parse_mutation_kind("bool") is .Some(.BoolLit)
+    assert parse_mutation_kind("bool_lit") is .Some(.BoolLit)
+    assert parse_mutation_kind("arith") is .Some(.ArithOp)
+    assert parse_mutation_kind("arith_op") is .Some(.ArithOp)
+    assert parse_mutation_kind("not") is .Some(.UnaryNot)
+    assert parse_mutation_kind("unary_not") is .Some(.UnaryNot)
+    assert parse_mutation_kind("unknown").is_none()
+
+    let text_rep = format_run_text(summary, RunConfig { color: false, show_killed: true })
+    assert text_rep.contains("50.0%")
+    assert text_rep.contains("Surviving Mutants (1)")
+    assert text_rep.contains("demo.t1")
+
+    let json_rep = format_run_json(summary)
+    assert json_rep.contains("\"score_pct\":50")
+    assert json_rep.contains("\"survivors\":[{")
+
+    let md_rep = format_run_markdown(summary)
+    assert md_rep.contains("## Lancet Mutation Report")
+    assert md_rep.contains("```diff")
+}
+
+test "MCP server handles initialize, ping, notifications, and tools/list" {
+    provide { std.sys.Host } {
+        let init_reply = handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+        assert init_reply is .Some(s) && s.contains("\"protocolVersion\":\"2024-11-05\"") && s.contains("\"name\":\"lancet\"")
+
+        let notif_reply = handle_mcp_request("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+        assert notif_reply.is_none()
+
+        let ping_reply = handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":\"p1\",\"method\":\"ping\"}")
+        assert ping_reply is .Some(s) && s.contains("\"id\":\"p1\"") && s.contains("\"result\":{}")
+
+        let tools_reply = handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")
+        assert tools_reply is .Some(s) && s.contains("lancet_list") && s.contains("lancet_run")
+    }
+}
+
+test "end-to-end mutation testing kills strong tests, catches weak boundary, and preserves source" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("lancet-e2e-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let pkg = "Package {\n    name: \"sample\"\n}\n"
+        let lib_src = "namespace sample\n\npub fn add_pos(a: u64, b: u64) -> u64 {\n    a + b\n}\n\npub fn is_adult(age: u64) -> bool {\n    age >= 18\n}\n"
+        let tests_src = "namespace sample\n\ntest \"add_pos sums inputs\" {\n    assert add_pos(2, 3) == 5\n    assert add_pos(10, 4) == 14\n}\n\ntest \"is_adult misses boundary 18\" {\n    assert is_adult(25)\n    assert !is_adult(10)\n}\n"
+
+        std.sys.write_text(tmp.join("package.blood")?, pkg)?
+        std.sys.write_text(tmp.join("lib.blood")?, lib_src)?
+        std.sys.write_text(tmp.join("lib_tests.blood")?, tests_src)?
+
+        let cfg = RunConfig {
+            root: tmp.path()
+            kinds: [.RelBoundary, .ArithOp]
+            timeout_sec: 15
+            format: .Json
+            color: false
+            quiet_progress: true
+        }
+        let summary = run_mutations(cfg)?
+
+        // `a + b` -> `a - b` must be killed; `age >= 18` -> `age > 18` must survive!
+        assert summary.killed >= 1
+        assert summary.survived >= 1
+        assert summary.unviable == 0
+
+        let saw_age_survivor = false
+        for r in summary.results {
+            if r.outcome == .Survived && r.mutant.fn_name == "is_adult" && r.mutant.original == ">=" && r.mutant.replacement == ">" {
+                saw_age_survivor = true
+            }
+        }
+        assert saw_age_survivor
+
+        // Verify original source file on disk was NEVER modified
+        let after_src = std.sys.Fs.read_text(tmp.join("lib.blood")?)?
+        assert after_src == lib_src
+    }
+}

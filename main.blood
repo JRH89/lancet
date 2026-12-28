@@ -1,0 +1,293 @@
+namespace lancet
+
+@derive(Copy, Eq)
+priv enum Subcommand {
+    Run
+    List
+    Mcp
+    Help
+    Version
+}
+
+priv struct ParsedCli {
+    cmd: Subcommand = .Run
+    cfg: RunConfig = RunConfig {}
+}
+
+priv fn help_text() -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("lancet v$VERSION — Blazing-fast incremental mutation testing for Blood\n\n")
+    out.push_str("USAGE:\n")
+    out.push_str("  lancet [run] [PATH] [OPTIONS]   Run mutation tests in an isolated shadow workspace\n")
+    out.push_str("  lancet list  [PATH] [OPTIONS]   List candidate mutations without running tests\n")
+    out.push_str("  lancet mcp                      Start the MCP stdio server for coding agents\n\n")
+    out.push_str("OPTIONS:\n")
+    out.push_str("  --file <SUBSTR>         Only mutate source files matching SUBSTR\n")
+    out.push_str("  --fn <SUBSTR>           Only mutate functions matching SUBSTR\n")
+    out.push_str("  --kind <LIST>           Comma-separated kinds: boundary,negate,range,logic,bool,arith,not\n")
+    out.push_str("  --limit <N>             Stop after planning/running at most N mutants\n")
+    out.push_str("  --max-per-fn <N>        Cap candidate mutants per function\n")
+    out.push_str("  --timeout <SEC>         Per-mutant timeout in seconds (default: 15)\n")
+    out.push_str("  --engine <vm|native>    Test engine passed to `blood test --engine`\n")
+    out.push_str("  --only-diff             Only mutate files modified in git working tree\n")
+    out.push_str("  --include-uncovered     Run mutants even in files with 0 statically discovered tests\n")
+    out.push_str("  --json                  Emit machine-readable JSON report\n")
+    out.push_str("  --markdown              Emit Markdown report (for PR comments / CI)\n")
+    out.push_str("  --show-killed           Include caught mutants and killing test names in report\n")
+    out.push_str("  --fail-on-survivor      Exit 1 if any mutant survives\n")
+    out.push_str("  --min-score <PCT>       Exit 1 if mutation score is below PCT (0-100)\n")
+    out.push_str("  --no-color              Disable ANSI colors\n")
+    out.push_str("  -q, --quiet             Suppress live progress lines on stderr\n")
+    out.push_str("  -h, --help              Show this help\n")
+    out.push_str("  -V, --version           Show version\n")
+    out.to_str() ?? ""
+}
+
+/// Parses CLI arguments into a `ParsedCli` configuration.
+pub fn parse_args(args: [str], default_color: bool) -> ParsedCli fails { LancetError } {
+    let cmd: Subcommand = .Run
+    let root = "."
+    let root_set = false
+    let file_filter = ""
+    let fn_filter = ""
+    let kinds: Vec<MutationKind> = []
+    let limit: u64 = 0
+    let max_per_fn: u64 = 0
+    let timeout_sec: u64 = 15
+    let engine = ""
+    let only_diff = false
+    let skip_uncovered = true
+    let format: OutputFormat = .Text
+    let color = default_color
+    let verbose = false
+    let show_killed = false
+    let fail_on_survivor = false
+    let min_score: u64 = 0
+    let quiet_progress = false
+
+    let i: u64 = 0
+    if args.len() > 0 {
+        let first = args[0]
+        if first == "run" {
+            cmd = .Run
+            i = 1
+        } else if first == "list" {
+            cmd = .List
+            i = 1
+        } else if first == "mcp" {
+            cmd = .Mcp
+            i = 1
+        } else if first == "help" || first == "--help" || first == "-h" {
+            return ParsedCli { cmd: .Help }
+        } else if first == "version" || first == "--version" || first == "-V" {
+            return ParsedCli { cmd: .Version }
+        }
+    }
+
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            return ParsedCli { cmd: .Help }
+        } else if a == "-V" || a == "--version" {
+            return ParsedCli { cmd: .Version }
+        } else if a == "--json" {
+            format = .Json
+            color = false
+            quiet_progress = true
+        } else if a == "--markdown" || a == "--md" {
+            format = .Markdown
+            color = false
+        } else if a == "--no-color" {
+            color = false
+        } else if a == "-v" || a == "--verbose" {
+            verbose = true
+            show_killed = true
+        } else if a == "--show-killed" {
+            show_killed = true
+        } else if a == "-q" || a == "--quiet" {
+            quiet_progress = true
+        } else if a == "--only-diff" {
+            only_diff = true
+        } else if a == "--include-uncovered" {
+            skip_uncovered = false
+        } else if a == "--fail-on-survivor" {
+            fail_on_survivor = true
+        } else if a == "--file" {
+            i += 1
+            if i >= args.len() { fail LancetError { message: "--file requires a value" } }
+            file_filter = args[i].clone()
+        } else if a == "--fn" {
+            i += 1
+            if i >= args.len() { fail LancetError { message: "--fn requires a value" } }
+            fn_filter = args[i].clone()
+        } else if a == "--kind" || a == "--kinds" {
+            i += 1
+            if i >= args.len() { fail LancetError { message: "$a requires a comma-separated list of kinds" } }
+            let parts = args[i].split(",")
+            for p in parts {
+                match parse_mutation_kind(p) {
+                    .Some(k) => kinds.push(k)
+                    .None => fail LancetError { message: "unknown mutation kind '$p' (expected: boundary,negate,range,logic,bool,arith,not)" }
+                }
+            }
+        } else if a == "--limit" {
+            i += 1
+            if i >= args.len() { fail LancetError { message: "--limit requires an integer" } }
+            limit = std.num.parse_u64(args[i]) catch {
+                _ => fail LancetError { message: "invalid --limit value '${args[i]}'" }
+            }
+        } else if a == "--max-per-fn" {
+            i += 1
+            if i >= args.len() { fail LancetError { message: "--max-per-fn requires an integer" } }
+            max_per_fn = std.num.parse_u64(args[i]) catch {
+                _ => fail LancetError { message: "invalid --max-per-fn value '${args[i]}'" }
+            }
+        } else if a == "--timeout" {
+            i += 1
+            if i >= args.len() { fail LancetError { message: "--timeout requires seconds" } }
+            timeout_sec = std.num.parse_u64(args[i]) catch {
+                _ => fail LancetError { message: "invalid --timeout value '${args[i]}'" }
+            }
+        } else if a == "--min-score" {
+            i += 1
+            if i >= args.len() { fail LancetError { message: "--min-score requires a percentage (0-100)" } }
+            min_score = std.num.parse_u64(args[i]) catch {
+                _ => fail LancetError { message: "invalid --min-score value '${args[i]}'" }
+            }
+            if min_score > 100 {
+                fail LancetError { message: "--min-score must be between 0 and 100" }
+            }
+        } else if a == "--engine" {
+            i += 1
+            if i >= args.len() { fail LancetError { message: "--engine requires 'vm' or 'native'" } }
+            let eng = args[i]
+            if eng != "vm" && eng != "native" {
+                fail LancetError { message: "invalid --engine '$eng' (expected 'vm' or 'native')" }
+            }
+            engine = eng.clone()
+        } else if a.starts_with("-") {
+            fail LancetError { message: "unknown option '$a' (try `lancet --help`)" }
+        } else if !root_set {
+            root = a.clone()
+            root_set = true
+        } else {
+            fail LancetError { message: "unexpected argument '$a'" }
+        }
+        i += 1
+    }
+
+    ParsedCli {
+        cmd
+        cfg: RunConfig {
+            root
+            file_filter
+            fn_filter
+            kinds
+            limit
+            max_per_fn
+            timeout_sec
+            engine
+            only_diff
+            skip_uncovered
+            format
+            color
+            verbose
+            show_killed
+            fail_on_survivor
+            min_score
+            quiet_progress
+        }
+    }
+}
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } {
+    try {
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(s).view_of())?
+    } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("lancet: stdout error: $kind")
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let no_color_env = std.sys.Env.var("NO_COLOR").is_some()
+    let default_color = !no_color_env && std.sys.Stdio.is_tty(1)
+    let args = std.os.args()
+
+    let parsed = try {
+        parse_args(args.view_of(), default_color)?
+    } catch {
+        LancetError { message } => {
+            std.sys.Stdio.eprintln("lancet: $message")
+            return 2
+        }
+    }
+
+    match parsed.cmd {
+        .Help => {
+            write_stdout(help_text())
+            0
+        }
+        .Version => {
+            write_stdout("lancet $VERSION\n")
+            0
+        }
+        .Mcp => serve_mcp()
+        .List => {
+            try {
+                let abs_root = std.sys.Fs.resolve(parsed.cfg.root)?
+                let resolved_cfg = RunConfig { root: abs_root.clone(), ..parsed.cfg }
+                let (mutants, _) = plan_project_mutants(resolved_cfg)?
+                let out = match parsed.cfg.format {
+                    .Json => format_list_json(abs_root, mutants.view_of())
+                    _ => format_list_text(abs_root, mutants.view_of(), parsed.cfg.color)
+                }
+                write_stdout(out)
+                0
+            } catch {
+                LancetError { message } => {
+                    std.sys.Stdio.eprintln("lancet: $message")
+                    2
+                }
+                std.sys.IoError { path, kind } => {
+                    std.sys.Stdio.eprintln("lancet: io error on '$path': $kind")
+                    2
+                }
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("lancet: invalid UTF-8 in source file")
+                    2
+                }
+            }
+        }
+        .Run => {
+            try {
+                let summary = run_mutations(parsed.cfg)?
+                let out = match parsed.cfg.format {
+                    .Json => format_run_json(summary)
+                    .Markdown => format_run_markdown(summary)
+                    .Text => format_run_text(summary, parsed.cfg)
+                }
+                write_stdout(out)
+                if parsed.cfg.fail_on_survivor && summary.survived > 0 {
+                    return 1
+                }
+                if parsed.cfg.min_score > 0 && summary.score_pct() < parsed.cfg.min_score {
+                    return 1
+                }
+                0
+            } catch {
+                LancetError { message } => {
+                    std.sys.Stdio.eprintln("lancet: $message")
+                    2
+                }
+                std.sys.IoError { path, kind } => {
+                    std.sys.Stdio.eprintln("lancet: io error on '$path': $kind")
+                    2
+                }
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("lancet: invalid UTF-8 in source file")
+                    2
+                }
+            }
+        }
+    }
+}
