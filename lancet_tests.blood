@@ -200,9 +200,14 @@ test "CLI argument parser handles subcommands, parallel jobs, cache flags, and e
     assert p1.cfg.format == .Json
     assert !p1.cfg.color
 
-    let p_auto = parse_args(["ui", ".", "--jobs", "auto"], true)?
+    let p_auto = parse_args(["ui", ".", "--jobs", "auto", "--diff-lines"], true)?
     assert p_auto.cmd == .Ui
     assert p_auto.cfg.jobs == 0
+    assert p_auto.cfg.diff_lines
+
+    let diff_sample = "diff --git a/math.blood b/math.blood\n--- a/math.blood\n+++ b/math.blood\n@@ -10,0 +11,3 @@\n+a\n+b\n+c\n@@ -25 +28 @@\n+x\n"
+    let dmap = parse_git_diff_lines(diff_sample)
+    assert dmap.lookup("math.blood") is .Some(ls) && ls.contains(11) && ls.contains(12) && ls.contains(13) && ls.contains(28) && !ls.contains(14)
 
     let p2 = parse_args(["mcp"], false)?
     assert p2.cmd == .Mcp

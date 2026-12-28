@@ -96,6 +96,86 @@ priv fn is_excluded_file(rel: str, exclude_files: [str]) -> bool {
     false
 }
 
+/// Parses unified diff output (`git diff -U0`) into a map of `rel_file -> Set<1-based changed line>`.
+pub fn parse_git_diff_lines(diff_text: str) -> Map<str, Set<u64>> {
+    let out: Map<str, Set<u64>> = Map.new()
+    let current_file = ""
+    let lines = diff_text.lines()
+    for line in lines {
+        if line.starts_with("+++ /dev/null") {
+            current_file = ""
+            continue
+        }
+        if line.starts_with("+++ ") {
+            let bytes = std.bytes.of_str(line)
+            let b = std.bytes.Bytes.with_capacity(bytes.len() - 4)
+            b.push_bytes(bytes.view_of()[4..bytes.len()])
+            let raw_p = (b.to_str() ?? "").trim()
+            // Strip standard or mnemonic git prefixes (b/, w/, i/, c/, o/) if present
+            if raw_p.len() > 2 && raw_p.byte(1) == '/' {
+                let p0 = raw_p.byte(0)
+                if p0 == 'b' || p0 == 'w' || p0 == 'i' || p0 == 'c' || p0 == 'o' {
+                    let rb = std.bytes.of_str(raw_p)
+                    let sb = std.bytes.Bytes.with_capacity(rb.len() - 2)
+                    sb.push_bytes(rb.view_of()[2..rb.len()])
+                    current_file = sb.to_str() ?? raw_p
+                    continue
+                }
+            }
+            current_file = raw_p
+            continue
+        }
+        if !current_file.is_empty() && line.starts_with("@@ ") {
+            // Format: @@ -old_start[,old_count] +new_start[,new_count] @@
+            let plus_pos = line.find(" +") ?? line.len()
+            if plus_pos + 2 >= line.len() { continue }
+            let after_plus = plus_pos + 2
+            let end_pos = line.find_from(" ", after_plus) ?? line.len()
+            let bytes = std.bytes.of_str(line)
+            let rb = std.bytes.Bytes.with_capacity(end_pos - after_plus)
+            rb.push_bytes(bytes.view_of()[after_plus..end_pos])
+            let range_str = rb.to_str() ?? ""
+            let comma_pos = range_str.find(",") ?? range_str.len()
+            let (start_line, count) = if comma_pos < range_str.len() {
+                let rbytes = std.bytes.of_str(range_str)
+                let sb = std.bytes.Bytes.with_capacity(comma_pos)
+                sb.push_bytes(rbytes.view_of()[0..comma_pos])
+                let cb = std.bytes.Bytes.with_capacity(rbytes.len() - (comma_pos + 1))
+                cb.push_bytes(rbytes.view_of()[(comma_pos + 1)..rbytes.len()])
+                let s = std.num.parse_u64(sb.to_str() ?? "") ?? 0
+                let c = std.num.parse_u64(cb.to_str() ?? "") ?? 0
+                (s, c)
+            } else {
+                let s = std.num.parse_u64(range_str) ?? 0
+                (s, if s > 0 { 1u64 } else { 0u64 })
+            }
+            if start_line > 0 && count > 0 {
+                let cur_set = out.lookup(current_file) ?? Set.new()
+                for offset in 0..count {
+                    let _ = cur_set.insert(start_line + offset)
+                }
+                out.insert(current_file.clone(), cur_set)
+            }
+        }
+    }
+    out
+}
+
+/// Runs `git diff -U0 HEAD` in `root` to collect exact changed line numbers per file.
+pub fn git_changed_lines(root: str) -> Map<str, Set<u64>> needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "diff")
+    std.sys.arg(mut cmd, "--no-prefix")
+    std.sys.arg(mut cmd, "-U0")
+    std.sys.arg(mut cmd, "HEAD")
+    cmd.cwd = root.clone()
+    let res = try std.sys.Process.run_status(cmd)
+    if res is .Ok(out) {
+        return parse_git_diff_lines(out.stdout)
+    }
+    Map.new()
+}
+
 /// Discovers candidate `.blood` source files in `root`, honoring filters and excludes.
 pub fn discover_source_files(
     root: str,
@@ -268,8 +348,9 @@ pub fn plan_project_mutants(
         root,
         cfg.file_filter,
         cfg.exclude_files.view_of(),
-        cfg.only_diff,
+        cfg.only_diff || cfg.diff_lines,
     )?
+    let diff_line_map = if cfg.diff_lines { git_changed_lines(root) } else { Map.new() }
     let sources: Map<str, str> = Map.new()
     let all_mutants: Vec<Mutant> = []
     let next_id: u64 = 1
@@ -288,7 +369,15 @@ pub fn plan_project_mutants(
         )
         next_id = updated_id
         sources.insert(rel.clone(), src)
+        let allowed_lines_opt: Option<Set<u64>> = if cfg.diff_lines { diff_line_map.lookup(rel) } else { .None }
         for m in move file_mutants {
+            if cfg.diff_lines {
+                // If file is tracked with diff hunks, keep only mutants on changed lines
+                // (untracked new files have no diff entry, so all their lines are new/included)
+                if allowed_lines_opt is .Some(lset) && !lset.contains(m.line) {
+                    continue
+                }
+            }
             if cfg.limit > 0 && all_mutants.len() >= cfg.limit {
                 break
             }

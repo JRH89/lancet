@@ -35,6 +35,7 @@ priv fn help_text() -> str {
     out.push_str("  --timeout <SEC>         Per-mutant timeout in seconds (default: 15)\n")
     out.push_str("  --engine <vm|native>    Test engine passed to `blood test --engine`\n")
     out.push_str("  --only-diff             Only mutate files modified in git working tree\n")
+    out.push_str("  --diff-lines            Only mutate exact git-changed lines (git diff -U0 HEAD)\n")
     out.push_str("  --no-symbol-targeting   Target whole files instead of qualified function symbols\n")
     out.push_str("  --no-cache              Disable incremental cone-hash verdict caching\n")
     out.push_str("  --clear-cache           Ignore existing cache entries and overwrite on completion\n")
@@ -66,6 +67,7 @@ pub fn parse_args(args: [str], default_color: bool) -> ParsedCli fails { LancetE
     let jobs: u64 = 1
     let engine = ""
     let only_diff = false
+    let diff_lines = false
     let skip_uncovered = true
     let symbol_targeting = true
     let use_cache = true
@@ -131,6 +133,8 @@ pub fn parse_args(args: [str], default_color: bool) -> ParsedCli fails { LancetE
             quiet_progress = true
         } else if a == "--only-diff" {
             only_diff = true
+        } else if a == "--diff-lines" {
+            diff_lines = true
         } else if a == "--include-uncovered" {
             skip_uncovered = false
         } else if a == "--no-symbol-targeting" {
@@ -242,6 +246,7 @@ pub fn parse_args(args: [str], default_color: bool) -> ParsedCli fails { LancetE
             jobs
             engine
             only_diff
+            diff_lines
             skip_uncovered
             symbol_targeting
             use_cache

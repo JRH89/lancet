@@ -243,6 +243,7 @@ USAGE:
 | `--timeout <SEC>` | Per-mutant timeout in seconds (default: `15`) |
 | `--engine <vm\|native>` | Test engine passed to `blood test --engine` |
 | `--only-diff` | Only mutate files modified in the git working tree |
+| `--diff-lines` | Only mutate exact git-changed lines (`git diff -U0 HEAD`) |
 | `--no-symbol-targeting` | Target whole files instead of qualified function symbols |
 | `--no-cache` | Disable cone-hash incremental verdict caching |
 | `--clear-cache` | Ignore existing cache entries and overwrite on completion |
