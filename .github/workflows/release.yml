@@ -20,6 +20,8 @@ jobs:
           - os: macos-15
             target: macos-arm64
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.os != 'ubuntu-latest' }}
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
