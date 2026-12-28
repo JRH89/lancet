@@ -70,7 +70,6 @@ pub fn git_changed_files(root: str) -> Set<str> needs { std.sys.Process } {
                 let b = std.bytes.Bytes.with_capacity(bytes.len() - 3)
                 b.push_bytes(bytes.view_of()[3..bytes.len()])
                 let raw_path = (b.to_str() ?? "").trim()
-                // Handle rename syntax: "old -> new"
                 let arrow_pos = raw_path.find(" -> ") ?? raw_path.len()
                 let path = if arrow_pos < raw_path.len() {
                     let rb = std.bytes.of_str(raw_path)
@@ -89,10 +88,28 @@ pub fn git_changed_files(root: str) -> Set<str> needs { std.sys.Process } {
     changed
 }
 
-/// Discovers candidate `.blood` source files in `root`, honoring `file_filter` and `only_diff`.
+/// Checks if a relative path matches any exclusion pattern.
+priv fn is_excluded_file(rel: str, exclude_files: [str]) -> bool {
+    for ex in exclude_files {
+        if !ex.is_empty() && rel.contains(ex) { return true }
+    }
+    false
+}
+
+/// Discovers candidate `.blood` source files in `root`, honoring filters and excludes.
 pub fn discover_source_files(
     root: str,
     file_filter: str,
+    only_diff: bool,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    discover_source_files_with_excludes(root, file_filter, [], only_diff)?
+}
+
+/// Discovers candidate `.blood` source files in `root`, honoring `exclude_files`.
+pub fn discover_source_files_with_excludes(
+    root: str,
+    file_filter: str,
+    exclude_files: [str],
     only_diff: bool,
 ) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let all: Vec<str> = []
@@ -103,23 +120,27 @@ pub fn discover_source_files(
     for rel in move all {
         if only_diff && !changed.contains(rel) { continue }
         if !file_filter.is_empty() && !rel.contains(file_filter) { continue }
+        if is_excluded_file(rel, exclude_files) { continue }
         filtered.push(move rel)
     }
     filtered
 }
 
-/// Runs `blood map --sig --json` in `root` to inspect public/private function metadata.
-pub fn discover_functions(root: str) -> Vec<FunctionInfo> needs { std.sys.Process } {
+/// Runs `blood [--db DIR] map --sig --json` in `root` to inspect function metadata.
+pub fn discover_functions(root: str, store_dir: str) -> Vec<FunctionInfo> needs { std.sys.Process } {
     let funcs: Vec<FunctionInfo> = []
     let cmd = std.sys.command("blood")
+    if !store_dir.is_empty() {
+        std.sys.arg(mut cmd, "--db")
+        std.sys.arg(mut cmd, store_dir)
+    }
     std.sys.arg(mut cmd, "map")
     std.sys.arg(mut cmd, "--sig")
     std.sys.arg(mut cmd, "--json")
     cmd.cwd = root.clone()
     let res = try std.sys.Process.run_status(cmd)
     if res is .Ok(out) {
-        let parsed = parse_map_sigs_json(out.stdout)
-        return parsed
+        return parse_map_sigs_json(out.stdout)
     }
     funcs
 }
@@ -149,13 +170,64 @@ pub fn parse_map_sigs_json(json_text: str) -> Vec<FunctionInfo> {
     out
 }
 
-/// Queries `blood [--db DIR] test --list --json <file>` and returns the number of reachable tests.
-/// Returns `.None` if the query failed (e.g., store/check error), `.Some(n)` otherwise.
-pub fn count_tests_for_file(
+/// Reachability summary for a symbol or file from `blood test --list --json <target>`.
+pub struct TargetReachability {
+    pub target: str
+    pub test_count: u64
+    pub cones_fingerprint: str
+}
+
+/// Parses test count and combined reaching-test cone fingerprint from `blood test --list --json`.
+pub fn parse_target_reachability(target: str, json_text: str) -> Option<TargetReachability> {
+    let trimmed = json_text.trim()
+    if trimmed.is_empty() { return .None }
+    let raw = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(raw.view_of())
+
+    let err_res = try cur.opt_str("error")
+    if err_res is .Ok(.Some(e)) && !e.is_empty() {
+        return .None
+    }
+
+    let picked = (try cur.opt_u64("picked")).ok() ?? .None
+    let listed = (try cur.opt_u64("listed")).ok() ?? .None
+    let count = match picked {
+        .Some(p) => p
+        .None => match listed {
+            .Some(l) => l
+            .None => return .None
+        }
+    }
+
+    let cones: Vec<str> = []
+    let choices_res = try cur.opt_field("choices")
+    if choices_res is .Ok(.Some(choices_cur)) {
+        let iter = choices_cur
+        while true {
+            let next_res = try iter.next_elem()
+            let .Ok(opt_elem) = next_res else { break }
+            let .Some(elem) = opt_elem else { break }
+            let tname = elem.str_or("name", "") ?? ""
+            let cone = elem.str_or("cone", "") ?? ""
+            cones.push("${tname}=${cone}")
+        }
+    }
+    cones.sort()
+    let joined = std.text.join(cones, "|")
+    let fp = u64_to_hex(std.hash.xxh64(std.bytes.of_str(joined).view_of(), 0x5445_5354u64))
+    .Some(TargetReachability {
+        target: target.clone()
+        test_count: count
+        cones_fingerprint: fp
+    })
+}
+
+/// Queries `blood [--db DIR] test --list --json <target>` for a symbol or file.
+pub fn query_target_reachability(
     work_dir: str,
     store_dir: str,
-    rel_file: str,
-) -> Option<u64> needs { std.sys.Process } {
+    target: str,
+) -> Option<TargetReachability> needs { std.sys.Process } {
     let cmd = std.sys.command("blood")
     if !store_dir.is_empty() {
         std.sys.arg(mut cmd, "--db")
@@ -164,28 +236,19 @@ pub fn count_tests_for_file(
     std.sys.arg(mut cmd, "test")
     std.sys.arg(mut cmd, "--list")
     std.sys.arg(mut cmd, "--json")
-    std.sys.arg(mut cmd, rel_file)
+    std.sys.arg(mut cmd, target)
     cmd.cwd = work_dir.clone()
     let res = try std.sys.Process.run_status(cmd)
     let .Ok(out) = res else { return .None }
-    parse_test_list_count(out.stdout)
+    parse_target_reachability(target, out.stdout)
 }
 
 /// Parses the test count (`picked` or `listed`) from `blood test --list --json` output.
 pub fn parse_test_list_count(json_text: str) -> Option<u64> {
-    let trimmed = json_text.trim()
-    if trimmed.is_empty() { return .None }
-    let raw = std.bytes.of_str(trimmed)
-    let cur = std.json.Cursor.new(raw.view_of())
-    let picked_res = try cur.opt_u64("picked")
-    if picked_res is .Ok(.Some(p)) {
-        return .Some(p)
+    match parse_target_reachability("", json_text) {
+        .Some(r) => .Some(r.test_count)
+        .None => .None
     }
-    let listed_res = try cur.opt_u64("listed")
-    if listed_res is .Ok(.Some(l)) {
-        return .Some(l)
-    }
-    .None
 }
 
 /// Reads all discovered source files and plans candidate mutations according to `cfg`.
@@ -201,7 +264,12 @@ pub fn plan_project_mutants(
         }
     }
 
-    let files = discover_source_files(root, cfg.file_filter, cfg.only_diff)?
+    let files = discover_source_files_with_excludes(
+        root,
+        cfg.file_filter,
+        cfg.exclude_files.view_of(),
+        cfg.only_diff,
+    )?
     let sources: Map<str, str> = Map.new()
     let all_mutants: Vec<Mutant> = []
     let next_id: u64 = 1
@@ -209,11 +277,12 @@ pub fn plan_project_mutants(
     for rel in files {
         let full = std.path.join(root, rel)
         let src = std.sys.Fs.read_text(full)?
-        let (file_mutants, updated_id) = plan_mutations(
+        let (file_mutants, updated_id) = plan_mutations_with_excludes(
             rel,
             src,
             cfg.kinds.view_of(),
             cfg.fn_filter,
+            cfg.exclude_fns.view_of(),
             cfg.max_per_fn,
             next_id,
         )

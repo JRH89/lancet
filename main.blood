@@ -4,6 +4,7 @@ namespace lancet
 priv enum Subcommand {
     Run
     List
+    Ui
     Mcp
     Help
     Version
@@ -12,25 +13,32 @@ priv enum Subcommand {
 priv struct ParsedCli {
     cmd: Subcommand = .Run
     cfg: RunConfig = RunConfig {}
+    overrides: CliOverrides = CliOverrides {}
 }
 
 priv fn help_text() -> str {
-    let out = std.bytes.Bytes.with_capacity(1024)
+    let out = std.bytes.Bytes.with_capacity(1536)
     out.push_str("lancet v$VERSION — Blazing-fast incremental mutation testing for Blood\n\n")
     out.push_str("USAGE:\n")
-    out.push_str("  lancet [run] [PATH] [OPTIONS]   Run mutation tests in an isolated shadow workspace\n")
+    out.push_str("  lancet [run] [PATH] [OPTIONS]   Run mutation tests in isolated shadow workspaces\n")
+    out.push_str("  lancet ui    [PATH] [OPTIONS]   Run mutation tests and open the interactive TUI explorer\n")
     out.push_str("  lancet list  [PATH] [OPTIONS]   List candidate mutations without running tests\n")
     out.push_str("  lancet mcp                      Start the MCP stdio server for coding agents\n\n")
     out.push_str("OPTIONS:\n")
+    out.push_str("  -j, --jobs <N|auto>     Parallel shadow workers (default: 1; 'auto' uses CPU count)\n")
+    out.push_str("  --config <PATH>         Path to lancet.json config file (default: <PATH>/lancet.json)\n")
     out.push_str("  --file <SUBSTR>         Only mutate source files matching SUBSTR\n")
     out.push_str("  --fn <SUBSTR>           Only mutate functions matching SUBSTR\n")
-    out.push_str("  --kind <LIST>           Comma-separated kinds: boundary,negate,range,logic,bool,arith,not\n")
+    out.push_str("  --kind <LIST>           Kinds: boundary,negate,range,logic,bool,arith,not,cond,pattern,bitwise\n")
     out.push_str("  --limit <N>             Stop after planning/running at most N mutants\n")
     out.push_str("  --max-per-fn <N>        Cap candidate mutants per function\n")
     out.push_str("  --timeout <SEC>         Per-mutant timeout in seconds (default: 15)\n")
     out.push_str("  --engine <vm|native>    Test engine passed to `blood test --engine`\n")
     out.push_str("  --only-diff             Only mutate files modified in git working tree\n")
-    out.push_str("  --include-uncovered     Run mutants even in files with 0 statically discovered tests\n")
+    out.push_str("  --no-symbol-targeting   Target whole files instead of qualified function symbols\n")
+    out.push_str("  --no-cache              Disable incremental cone-hash verdict caching\n")
+    out.push_str("  --clear-cache           Ignore existing cache entries and overwrite on completion\n")
+    out.push_str("  --include-uncovered     Run mutants even in files/symbols with 0 statically discovered tests\n")
     out.push_str("  --json                  Emit machine-readable JSON report\n")
     out.push_str("  --markdown              Emit Markdown report (for PR comments / CI)\n")
     out.push_str("  --show-killed           Include caught mutants and killing test names in report\n")
@@ -48,15 +56,20 @@ pub fn parse_args(args: [str], default_color: bool) -> ParsedCli fails { LancetE
     let cmd: Subcommand = .Run
     let root = "."
     let root_set = false
+    let config_path = ""
     let file_filter = ""
     let fn_filter = ""
     let kinds: Vec<MutationKind> = []
     let limit: u64 = 0
     let max_per_fn: u64 = 0
     let timeout_sec: u64 = 15
+    let jobs: u64 = 1
     let engine = ""
     let only_diff = false
     let skip_uncovered = true
+    let symbol_targeting = true
+    let use_cache = true
+    let clear_cache = false
     let format: OutputFormat = .Text
     let color = default_color
     let verbose = false
@@ -64,6 +77,13 @@ pub fn parse_args(args: [str], default_color: bool) -> ParsedCli fails { LancetE
     let fail_on_survivor = false
     let min_score: u64 = 0
     let quiet_progress = false
+
+    let cli_timeout_set = false
+    let cli_jobs_set = false
+    let cli_min_score_set = false
+    let cli_max_per_fn_set = false
+    let cli_cache_set = false
+    let cli_symbol_set = false
 
     let i: u64 = 0
     if args.len() > 0 {
@@ -73,6 +93,9 @@ pub fn parse_args(args: [str], default_color: bool) -> ParsedCli fails { LancetE
             i = 1
         } else if first == "list" {
             cmd = .List
+            i = 1
+        } else if first == "ui" || first == "tui" {
+            cmd = .Ui
             i = 1
         } else if first == "mcp" {
             cmd = .Mcp
@@ -110,8 +133,20 @@ pub fn parse_args(args: [str], default_color: bool) -> ParsedCli fails { LancetE
             only_diff = true
         } else if a == "--include-uncovered" {
             skip_uncovered = false
+        } else if a == "--no-symbol-targeting" {
+            symbol_targeting = false
+            cli_symbol_set = true
+        } else if a == "--no-cache" {
+            use_cache = false
+            cli_cache_set = true
+        } else if a == "--clear-cache" {
+            clear_cache = true
         } else if a == "--fail-on-survivor" {
             fail_on_survivor = true
+        } else if a == "--config" {
+            i += 1
+            if i >= args.len() { fail LancetError { message: "--config requires a path" } }
+            config_path = args[i].clone()
         } else if a == "--file" {
             i += 1
             if i >= args.len() { fail LancetError { message: "--file requires a value" } }
@@ -127,9 +162,23 @@ pub fn parse_args(args: [str], default_color: bool) -> ParsedCli fails { LancetE
             for p in parts {
                 match parse_mutation_kind(p) {
                     .Some(k) => kinds.push(k)
-                    .None => fail LancetError { message: "unknown mutation kind '$p' (expected: boundary,negate,range,logic,bool,arith,not)" }
+                    .None => fail LancetError { message: "unknown mutation kind '$p' (expected: boundary,negate,range,logic,bool,arith,not,cond,pattern,bitwise)" }
                 }
             }
+        } else if a == "-j" || a == "--jobs" {
+            i += 1
+            if i >= args.len() { fail LancetError { message: "$a requires an integer or 'auto'" } }
+            if args[i] == "auto" {
+                jobs = 0
+            } else {
+                jobs = std.num.parse_u64(args[i]) catch {
+                    _ => fail LancetError { message: "invalid $a value '${args[i]}'" }
+                }
+                if jobs == 0 {
+                    fail LancetError { message: "$a must be >= 1 or 'auto'" }
+                }
+            }
+            cli_jobs_set = true
         } else if a == "--limit" {
             i += 1
             if i >= args.len() { fail LancetError { message: "--limit requires an integer" } }
@@ -142,12 +191,14 @@ pub fn parse_args(args: [str], default_color: bool) -> ParsedCli fails { LancetE
             max_per_fn = std.num.parse_u64(args[i]) catch {
                 _ => fail LancetError { message: "invalid --max-per-fn value '${args[i]}'" }
             }
+            cli_max_per_fn_set = true
         } else if a == "--timeout" {
             i += 1
             if i >= args.len() { fail LancetError { message: "--timeout requires seconds" } }
             timeout_sec = std.num.parse_u64(args[i]) catch {
                 _ => fail LancetError { message: "invalid --timeout value '${args[i]}'" }
             }
+            cli_timeout_set = true
         } else if a == "--min-score" {
             i += 1
             if i >= args.len() { fail LancetError { message: "--min-score requires a percentage (0-100)" } }
@@ -157,6 +208,7 @@ pub fn parse_args(args: [str], default_color: bool) -> ParsedCli fails { LancetE
             if min_score > 100 {
                 fail LancetError { message: "--min-score must be between 0 and 100" }
             }
+            cli_min_score_set = true
         } else if a == "--engine" {
             i += 1
             if i >= args.len() { fail LancetError { message: "--engine requires 'vm' or 'native'" } }
@@ -180,15 +232,20 @@ pub fn parse_args(args: [str], default_color: bool) -> ParsedCli fails { LancetE
         cmd
         cfg: RunConfig {
             root
+            config_path
             file_filter
             fn_filter
             kinds
             limit
             max_per_fn
             timeout_sec
+            jobs
             engine
             only_diff
             skip_uncovered
+            symbol_targeting
+            use_cache
+            clear_cache
             format
             color
             verbose
@@ -196,6 +253,14 @@ pub fn parse_args(args: [str], default_color: bool) -> ParsedCli fails { LancetE
             fail_on_survivor
             min_score
             quiet_progress
+        }
+        overrides: CliOverrides {
+            timeout_set: cli_timeout_set
+            jobs_set: cli_jobs_set
+            min_score_set: cli_min_score_set
+            max_per_fn_set: cli_max_per_fn_set
+            cache_set: cli_cache_set
+            symbol_set: cli_symbol_set
         }
     }
 }
@@ -208,7 +273,7 @@ priv fn write_stdout(s: str) needs { std.sys.Stdio } {
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty } {
     let no_color_env = std.sys.Env.var("NO_COLOR").is_some()
     let default_color = !no_color_env && std.sys.Stdio.is_tty(1)
     let args = std.os.args()
@@ -231,15 +296,20 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
             write_stdout("lancet $VERSION\n")
             0
         }
-        .Mcp => serve_mcp()
+        .Mcp => {
+            provide { std.tasks.PoolTasks } {
+                serve_mcp()
+            }
+        }
         .List => {
             try {
-                let abs_root = std.sys.Fs.resolve(parsed.cfg.root)?
-                let resolved_cfg = RunConfig { root: abs_root.clone(), ..parsed.cfg }
+                let merged = load_and_merge_config(parsed.cfg, parsed.overrides)?
+                let abs_root = std.sys.Fs.resolve(merged.root)?
+                let resolved_cfg = RunConfig { root: abs_root.clone(), ..merged }
                 let (mutants, _) = plan_project_mutants(resolved_cfg)?
-                let out = match parsed.cfg.format {
+                let out = match resolved_cfg.format {
                     .Json => format_list_json(abs_root, mutants.view_of())
-                    _ => format_list_text(abs_root, mutants.view_of(), parsed.cfg.color)
+                    _ => format_list_text(abs_root, mutants.view_of(), resolved_cfg.color)
                 }
                 write_stdout(out)
                 0
@@ -258,34 +328,59 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
                 }
             }
         }
+        .Ui => {
+            provide { std.tasks.PoolTasks } {
+                try {
+                    let merged = load_and_merge_config(parsed.cfg, parsed.overrides)?
+                    let summary = run_mutations(merged)?
+                    run_tui(move summary, merged)?
+                } catch {
+                    LancetError { message } => {
+                        std.sys.Stdio.eprintln("lancet: $message")
+                        2
+                    }
+                    std.sys.IoError { path, kind } => {
+                        std.sys.Stdio.eprintln("lancet: io error on '$path': $kind")
+                        2
+                    }
+                    std.Malformed { .. } => {
+                        std.sys.Stdio.eprintln("lancet: invalid UTF-8 in source file")
+                        2
+                    }
+                }
+            }
+        }
         .Run => {
-            try {
-                let summary = run_mutations(parsed.cfg)?
-                let out = match parsed.cfg.format {
-                    .Json => format_run_json(summary)
-                    .Markdown => format_run_markdown(summary)
-                    .Text => format_run_text(summary, parsed.cfg)
-                }
-                write_stdout(out)
-                if parsed.cfg.fail_on_survivor && summary.survived > 0 {
-                    return 1
-                }
-                if parsed.cfg.min_score > 0 && summary.score_pct() < parsed.cfg.min_score {
-                    return 1
-                }
-                0
-            } catch {
-                LancetError { message } => {
-                    std.sys.Stdio.eprintln("lancet: $message")
-                    2
-                }
-                std.sys.IoError { path, kind } => {
-                    std.sys.Stdio.eprintln("lancet: io error on '$path': $kind")
-                    2
-                }
-                std.Malformed { .. } => {
-                    std.sys.Stdio.eprintln("lancet: invalid UTF-8 in source file")
-                    2
+            provide { std.tasks.PoolTasks } {
+                try {
+                    let merged = load_and_merge_config(parsed.cfg, parsed.overrides)?
+                    let summary = run_mutations(merged)?
+                    let out = match merged.format {
+                        .Json => format_run_json(summary)
+                        .Markdown => format_run_markdown(summary)
+                        .Text => format_run_text(summary, merged)
+                    }
+                    write_stdout(out)
+                    if merged.fail_on_survivor && summary.survived > 0 {
+                        return 1
+                    }
+                    if merged.min_score > 0 && summary.score_pct() < merged.min_score {
+                        return 1
+                    }
+                    0
+                } catch {
+                    LancetError { message } => {
+                        std.sys.Stdio.eprintln("lancet: $message")
+                        2
+                    }
+                    std.sys.IoError { path, kind } => {
+                        std.sys.Stdio.eprintln("lancet: io error on '$path': $kind")
+                        2
+                    }
+                    std.Malformed { .. } => {
+                        std.sys.Stdio.eprintln("lancet: invalid UTF-8 in source file")
+                        2
+                    }
                 }
             }
         }

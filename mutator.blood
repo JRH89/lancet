@@ -41,7 +41,7 @@ priv fn next_sig(tokens: [Token], idx: u64) -> Option<u64> {
     .None
 }
 
-/// Checks if a token can end a value expression (so `-` or `<` after it is a binary operator).
+/// Checks if a token can end a value expression (so `-`, `<`, `&`, `|`, `^` after it is binary).
 priv fn can_end_expr(tok: Token) -> bool {
     match tok.kind {
         .Number => true
@@ -66,8 +66,6 @@ priv fn can_end_expr(tok: Token) -> bool {
 }
 
 /// Heuristically detects whether a `<` token opens a generic type argument list rather than a comparison.
-/// Checks: uppercase type name right before `<` (e.g. `Vec<T>`, `Option<u64>`), or `fn name<...>` /
-/// `struct Name<...>` / `impl<...>`, or balanced `<...>` followed by `(` / `{` / `:` / `,` / `)` / `>` / `.` / `]`.
 priv fn looks_like_generic_open(tokens: [Token], idx: u64) -> bool {
     if prev_sig(tokens, idx) is .Some(pi) {
         let pt = tokens[pi]
@@ -76,7 +74,6 @@ priv fn looks_like_generic_open(tokens: [Token], idx: u64) -> bool {
                 pt.text == "enum" || pt.text == "trait" || pt.text == "type" {
                 return true
             }
-            // UpperCamelCase type name immediately followed by `<` with no space, e.g. `Vec<u64>`
             if pt.text.len() > 0 && is_upper(pt.text.byte(0)) && pt.end == tokens[idx].start {
                 return true
             }
@@ -86,7 +83,6 @@ priv fn looks_like_generic_open(tokens: [Token], idx: u64) -> bool {
         }
     }
 
-    // Look ahead for a matching `>` on the same line with only type-like tokens inside
     let depth: u64 = 1
     let k = idx + 1
     while k < tokens.len() && k < idx + 32 {
@@ -99,19 +95,16 @@ priv fn looks_like_generic_open(tokens: [Token], idx: u64) -> bool {
         } else if tk.kind == .Gt {
             depth -= 1
             if depth == 0 {
-                // Inspect what follows the matching `>`
                 if next_sig(tokens, k) is .Some(ni) {
                     let nt = tokens[ni].kind
                     if nt == .LParen || nt == .Dot || nt == .Colon || nt == .Comma ||
                         nt == .RParen || nt == .RBracket || nt == .Gt || nt == .LBrace ||
                         nt == .Eq || nt == .Arrow || nt == .Question {
-                        // Also make sure token immediately before `<` wasn't a number or binary expr
                         if prev_sig(tokens, idx) is .Some(pi2) {
                             if tokens[pi2].kind == .Number || tokens[pi2].kind == .StringLit ||
                                 tokens[pi2].kind == .CharLit {
                                 return false
                             }
-                            // Only treat as generic if `<` had no whitespace after identifier (e.g. `foo<T>()`)
                             if tokens[pi2].end == tokens[idx].start {
                                 return true
                             }
@@ -208,17 +201,119 @@ priv fn kind_allowed(kinds: [MutationKind], k: MutationKind) -> bool {
     false
 }
 
-/// Checks if a function name matches the optional filter substring.
-priv fn fn_allowed(fn_filter: str, fn_name: str) -> bool {
-    if fn_filter.is_empty() { return true }
-    fn_name.contains(fn_filter)
+/// Checks if a function name matches the optional filter substring and isn't excluded.
+priv fn fn_allowed(fn_filter: str, exclude_fns: [str], fn_name: str, qualified_fn: str) -> bool {
+    if !fn_filter.is_empty() && !fn_name.contains(fn_filter) && !qualified_fn.contains(fn_filter) {
+        return false
+    }
+    for ex in exclude_fns {
+        if !ex.is_empty() && (fn_name.contains(ex) || qualified_fn.contains(ex)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses a `namespace a.b.c` declaration starting at the `namespace` token index.
+priv fn parse_namespace_decl(tokens: [Token], ns_idx: u64) -> str {
+    let out = ""
+    let k = ns_idx + 1
+    while k < tokens.len() {
+        let tk = tokens[k]
+        if tk.kind == .Newline || tk.kind == .Semicolon || tk.kind == .Comment {
+            break
+        }
+        if tk.kind == .Ident || tk.kind == .Dot {
+            out.push(tk.text)
+        } else {
+            break
+        }
+        k += 1
+    }
+    out
+}
+
+/// Parses a `// lancet:ignore` directive on a comment string.
+/// Returns `(ignore_all, ignore_fn, specific_kinds_csv)`.
+priv fn parse_ignore_comment(comment: str) -> (bool, bool, str) {
+    if comment.contains("lancet:ignore-fn") {
+        return (false, true, "")
+    }
+    let pos = comment.find("lancet:ignore") ?? comment.len()
+    if pos >= comment.len() {
+        return (false, false, "")
+    }
+    let after = pos + 13
+    if after < comment.len() && comment.byte(after) == '[' {
+        let close = comment.find_from("]", after + 1) ?? comment.len()
+        if close > after + 1 && close < comment.len() {
+            let bytes = std.bytes.of_str(comment)
+            let b = std.bytes.Bytes.with_capacity(close - (after + 1))
+            b.push_bytes(bytes.view_of()[(after + 1)..close])
+            let csv = b.to_str() ?? ""
+            return (false, false, csv)
+        }
+    }
+    (true, false, "")
+}
+
+/// Checks if a given `line` is suppressed for mutation kind `mk` by `// lancet:ignore` directives.
+priv fn is_line_ignored(
+    ignored_all: Set<u64>,
+    ignored_kinds: Map<u64, str>,
+    line: u64,
+    mk: MutationKind,
+) -> bool {
+    if ignored_all.contains(line) { return true }
+    if ignored_kinds.lookup(line) is .Some(csv) {
+        let parts = csv.split(",")
+        for p in parts {
+            if parse_mutation_kind(p) is .Some(k) && k == mk {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Scans comments to collect line-level `// lancet:ignore` directives.
+priv fn collect_ignore_directives(tokens: [Token]) -> (Set<u64>, Map<u64, str>) {
+    let ignore_all: Set<u64> = Set.new()
+    let ignore_kinds: Map<u64, str> = Map.new()
+
+    let i: u64 = 0
+    while i < tokens.len() {
+        let tok = tokens[i]
+        if tok.kind == .Comment {
+            let (all, is_fn, csv) = parse_ignore_comment(tok.text)
+            if !is_fn && (all || !csv.is_empty()) {
+                // Standalone comment applies to next line; trailing comment applies to current line
+                let has_code_before = false
+                let j = i
+                while j > 0 && tokens[j - 1].kind != .Newline {
+                    j -= 1
+                    if tokens[j].kind != .Comment {
+                        has_code_before = true
+                        break
+                    }
+                }
+                let target_line = if has_code_before { tok.line } else { tok.line + 1 }
+                if all {
+                    let _ = ignore_all.insert(target_line)
+                } else {
+                    ignore_kinds.insert(target_line, csv)
+                }
+            }
+        }
+        i += 1
+    }
+    (ignore_all, ignore_kinds)
 }
 
 /// Parses a function header starting at `fn` keyword token index, returning (name, body_lbrace_idx).
 priv fn parse_fn_header(tokens: [Token], fn_idx: u64) -> (str, Option<u64>) {
     let name = ""
     let k = fn_idx + 1
-    // Collect qualified name like `Foo.bar` or `parse_u64`
     while k < tokens.len() {
         let tk = tokens[k]
         if tk.kind == .Newline || tk.kind == .Comment {
@@ -228,7 +323,6 @@ priv fn parse_fn_header(tokens: [Token], fn_idx: u64) -> (str, Option<u64>) {
         if tk.kind == .Ident {
             name.push(tk.text)
             k += 1
-            // Check for `.method`
             if next_sig(tokens, k - 1) is .Some(di) {
                 if tokens[di].kind == .Dot {
                     if next_sig(tokens, di) is .Some(mi) {
@@ -245,7 +339,6 @@ priv fn parse_fn_header(tokens: [Token], fn_idx: u64) -> (str, Option<u64>) {
         break
     }
 
-    // Scan forward to find the body `{` (skipping `needs { ... }`, `fails { ... }`, `ensures { ... }`, `from { ... }`)
     let paren_depth: u64 = 0
     let bracket_depth: u64 = 0
     let skip_next_brace = false
@@ -266,7 +359,6 @@ priv fn parse_fn_header(tokens: [Token], fn_idx: u64) -> (str, Option<u64>) {
                 }
             } else if tk.kind == .LBrace {
                 if skip_next_brace {
-                    // Skip balanced `{ ... }` clause
                     let d: u64 = 1
                     k += 1
                     while k < tokens.len() && d > 0 {
@@ -279,7 +371,6 @@ priv fn parse_fn_header(tokens: [Token], fn_idx: u64) -> (str, Option<u64>) {
                 }
                 return (name, .Some(k))
             } else if tk.kind == .Semicolon || tk.kind == .Eq {
-                // Bodiless trait/service op or `= @intrinsic(...)`
                 return (name, .None)
             }
         }
@@ -288,9 +379,8 @@ priv fn parse_fn_header(tokens: [Token], fn_idx: u64) -> (str, Option<u64>) {
     (name, .None)
 }
 
-/// Checks if the current statement line starts with a non-mutatable statement (`assert`, `requires`, `ensures`, `dbg`, `const`, `type`, `@`).
+/// Checks if the current statement line starts with a non-mutatable statement.
 priv fn line_is_skipped_stmt(tokens: [Token], idx: u64) -> bool {
-    // Walk backwards to start of line
     let k = idx
     while k > 0 && tokens[k - 1].kind != .Newline {
         k -= 1
@@ -308,7 +398,6 @@ priv fn line_is_skipped_stmt(tokens: [Token], idx: u64) -> bool {
             return true
         }
     }
-    // Also check if we are inside `dbg(...)`
     let j = idx
     let pdepth: u64 = 0
     while j > k {
@@ -327,9 +416,8 @@ priv fn line_is_skipped_stmt(tokens: [Token], idx: u64) -> bool {
     false
 }
 
-/// Checks if `idx` is inside a `match` arm pattern (between `match ... {` arm start and `=>`).
+/// Checks if `idx` is inside a `match` arm pattern (between arm start and `=>`).
 priv fn in_match_pattern_side(tokens: [Token], idx: u64) -> bool {
-    // Look forward on the same line for `=>` before `{` or `;`
     let k = idx + 1
     while k < tokens.len() {
         let tk = tokens[k]
@@ -337,7 +425,6 @@ priv fn in_match_pattern_side(tokens: [Token], idx: u64) -> bool {
             return false
         }
         if tk.kind == .FatArrow {
-            // Only a pattern if there's no `if` guard between line start and `idx`
             let j = idx
             while j > 0 && tokens[j - 1].kind != .Newline && tokens[j - 1].kind != .LBrace {
                 j -= 1
@@ -352,7 +439,7 @@ priv fn in_match_pattern_side(tokens: [Token], idx: u64) -> bool {
     false
 }
 
-/// Checks if `tokens[idx]` sits inside a `const` / `type` / struct field / parameter type annotation.
+/// Checks if `tokens[idx]` sits inside a type annotation position.
 priv fn is_type_annotation_token(tokens: [Token], idx: u64) -> bool {
     if prev_sig(tokens, idx) is .Some(pi) {
         if tokens[pi].kind == .Colon || tokens[pi].kind == .Arrow {
@@ -362,8 +449,67 @@ priv fn is_type_annotation_token(tokens: [Token], idx: u64) -> bool {
     false
 }
 
+/// Finds the byte span of a simple single-line `if <cond> {` condition (skipping `if x is ...` pattern bindings
+/// and already-literal `if true` / `if false`).
+priv fn find_if_condition_span(tokens: [Token], if_idx: u64) -> Option<(u64, u64, u64, u64)> {
+    // Only mutate plain `if` (not `match` arm guards `pat if cond =>`)
+    if prev_sig(tokens, if_idx) is .Some(pi) {
+        let pk = tokens[pi].kind
+        let pt = tokens[pi].text
+        if pk == .Ident && pt != "else" && pt != "return" && pt != "break" {
+            // Looks like `pat if cond =>` guard
+            return .None
+        }
+    }
+
+    let first_cond = match next_sig(tokens, if_idx) {
+        .Some(ni) => ni
+        .None => return .None
+    }
+    let cond_start = tokens[first_cond].start
+    let cond_line = tokens[first_cond].line
+    let cond_col = tokens[first_cond].col
+
+    // Scan until depth-0 `{` on the same line
+    let pdepth: u64 = 0
+    let bdepth: u64 = 0
+    let k = first_cond
+    let last_sig = first_cond
+    let token_count: u64 = 0
+    while k < tokens.len() {
+        let tk = tokens[k]
+        if tk.kind == .Newline || tk.kind == .Semicolon || tk.kind == .FatArrow {
+            return .None
+        }
+        if tk.kind == .LParen { pdepth += 1 }
+        else if tk.kind == .RParen {
+            if pdepth > 0 { pdepth -= 1 }
+        } else if tk.kind == .LBracket { bdepth += 1 }
+        else if tk.kind == .RBracket {
+            if bdepth > 0 { bdepth -= 1 }
+        } else if tk.kind == .LBrace && pdepth == 0 && bdepth == 0 {
+            if token_count == 0 { return .None }
+            // Skip trivial `if true {` or `if false {` (BoolLit already handles those)
+            if token_count == 1 && tokens[first_cond].kind == .Ident &&
+                (tokens[first_cond].text == "true" || tokens[first_cond].text == "false") {
+                return .None
+            }
+            return .Some((cond_start, tokens[last_sig].end, cond_line, cond_col))
+        } else if tk.kind == .Ident && tk.text == "is" {
+            // Skip `if x is .Some(v)` pattern conditions to avoid unbound variable compile errors
+            return .None
+        }
+        if tk.kind != .Comment {
+            last_sig = k
+            token_count += 1
+        }
+        k += 1
+    }
+    .None
+}
+
 /// Plans all Blood-aware candidate mutations for one source file.
-pub fn plan_mutations(
+priv fn plan_mutations(
     file: str,
     src: str,
     kinds: [MutationKind],
@@ -371,22 +517,37 @@ pub fn plan_mutations(
     max_per_fn: u64,
     start_id: u64,
 ) -> (Vec<Mutant>, u64) {
+    plan_mutations_with_excludes(file, src, kinds, fn_filter, [], max_per_fn, start_id)
+}
+
+/// Plans all Blood-aware candidate mutations for one source file, including `exclude_fns`.
+pub fn plan_mutations_with_excludes(
+    file: str,
+    src: str,
+    kinds: [MutationKind],
+    fn_filter: str,
+    exclude_fns: [str],
+    max_per_fn: u64,
+    start_id: u64,
+) -> (Vec<Mutant>, u64) {
     let tokens = tokenize(src)
     let n = tokens.len()
-    let next_id = start_id
-    let mutants: Vec<Mutant> = []
+    let (ignore_all, ignore_kinds) = collect_ignore_directives(tokens.view_of())
 
-    // Scope stack for `{ ... }` blocks
+    let mutants: Vec<Mutant> = []
+    let next_id = start_id
+    let current_ns = ""
+
     let scopes: Vec<ScopeKind> = []
     let fn_stack: Vec<str> = []
     let current_fn = ""
     let fn_counts: Map<str, u64> = Map.new()
 
-    // Track generic `<...>` depth so `>` closing a generic isn't mutated as `>=`
     let generic_depth: u64 = 0
-    // Track index of pending `fn` body `{`
     let pending_fn_brace: Option<u64> = .None
     let pending_fn_name = ""
+    let pending_fn_skip = false
+    let ignore_next_fn = false
     let pending_scope: ScopeKind = .FnBody
     let has_pending_scope = false
 
@@ -394,39 +555,58 @@ pub fn plan_mutations(
     while i < n {
         let tok = tokens[i]
 
-        // Track top-level & container-level item headers
         let in_skip = scopes.len() > 0 && scopes[scopes.len() - 1] == .SkipBlock
         let in_fn = scopes.len() > 0 && scopes[scopes.len() - 1] == .FnBody
+
+        // Track `// lancet:ignore-fn` placed above the next function
+        if !in_skip && !in_fn && tok.kind == .Comment {
+            let (_, is_fn, _) = parse_ignore_comment(tok.text)
+            if is_fn { ignore_next_fn = true }
+            i += 1
+            continue
+        }
+
+        // Track `namespace a.b.c` at top level
+        if scopes.len() == 0 && tok.kind == .Ident && tok.text == "namespace" {
+            current_ns = parse_namespace_decl(tokens.view_of(), i)
+            i += 1
+            continue
+        }
 
         if !in_skip && !in_fn && tok.kind == .Ident {
             if tok.text == "test" {
                 pending_scope = .SkipBlock
                 has_pending_scope = true
+                ignore_next_fn = false
             } else if tok.text == "struct" || tok.text == "enum" || tok.text == "trait" ||
                 tok.text == "service" || tok.text == "bundle" {
                 pending_scope = .SkipBlock
                 has_pending_scope = true
+                ignore_next_fn = false
             } else if tok.text == "impl" || tok.text == "layer" {
                 pending_scope = .Container
                 has_pending_scope = true
+                ignore_next_fn = false
             } else if tok.text == "fn" {
                 let (fname, body_brace) = parse_fn_header(tokens.view_of(), i)
                 if body_brace is .Some(bidx) {
                     pending_fn_brace = .Some(bidx)
                     pending_fn_name = fname
+                    pending_fn_skip = ignore_next_fn
+                    ignore_next_fn = false
                     has_pending_scope = false
                 }
             }
         }
 
-        // Track brace open/close
         if tok.kind == .LBrace {
             if pending_fn_brace is .Some(bidx) && bidx == i {
-                scopes.push(.FnBody)
+                scopes.push(if pending_fn_skip { .SkipBlock } else { .FnBody })
                 fn_stack.push(current_fn.clone())
                 current_fn = pending_fn_name.clone()
                 pending_fn_brace = .None
                 pending_fn_name = ""
+                pending_fn_skip = false
             } else if has_pending_scope {
                 scopes.push(pending_scope)
                 fn_stack.push(current_fn.clone())
@@ -458,20 +638,17 @@ pub fn plan_mutations(
             continue
         }
 
-        // Only emit mutations inside `fn` bodies
         if !in_fn {
             i += 1
             continue
         }
 
-        // Reset generic depth at statement/expression boundaries
         if tok.kind == .Newline || tok.kind == .Semicolon {
             generic_depth = 0
             i += 1
             continue
         }
 
-        // Handle generic `<...>` tracking
         if tok.kind == .Lt && looks_like_generic_open(tokens.view_of(), i) {
             generic_depth += 1
             i += 1
@@ -487,7 +664,6 @@ pub fn plan_mutations(
             continue
         }
 
-        // Skip non-mutatable statements, attributes, patterns, and type positions
         if line_is_skipped_stmt(tokens.view_of(), i) ||
             in_match_pattern_side(tokens.view_of(), i) ||
             is_type_annotation_token(tokens.view_of(), i) {
@@ -495,12 +671,104 @@ pub fn plan_mutations(
             continue
         }
 
-        if !fn_allowed(fn_filter, current_fn) {
+        let qualified_fn = if current_ns.is_empty() {
+            current_fn.clone()
+        } else {
+            "${current_ns}.${current_fn}"
+        }
+        if !fn_allowed(fn_filter, exclude_fns, current_fn, qualified_fn) {
             i += 1
             continue
         }
 
-        // Collect candidate replacements for this token
+        // Handle multi-token `if <cond> {` -> `if true {` / `if false {` (CondForce)
+        if tok.kind == .Ident && tok.text == "if" && kind_allowed(kinds, .CondForce) {
+            if !is_line_ignored(ignore_all, ignore_kinds, tok.line, .CondForce) {
+                if find_if_condition_span(tokens.view_of(), i) is .Some((cs, ce, cl, cc)) {
+                    let raw = std.bytes.of_str(src)
+                    let ob = std.bytes.Bytes.with_capacity(ce - cs)
+                    ob.push_bytes(raw.view_of()[cs..ce])
+                    let orig_cond = ob.to_str() ?? ""
+                    let forced_vals = ["true", "false"]
+                    for fv in forced_vals {
+                        let cur_count = fn_counts.lookup(current_fn) ?? 0
+                        if max_per_fn > 0 && cur_count >= max_per_fn { break }
+                        let (orig_line, mut_line) = build_mutated_line(src, cs, ce, fv)
+                        mutants.push(Mutant {
+                            id: next_id
+                            file: file.clone()
+                            fn_name: current_fn.clone()
+                            qualified_fn: qualified_fn.clone()
+                            line: cl
+                            col: cc
+                            start: cs
+                            end: ce
+                            kind: .CondForce
+                            original: orig_cond.clone()
+                            replacement: fv.clone()
+                            line_text: orig_line
+                            mutated_line_text: mut_line
+                        })
+                        next_id += 1
+                        fn_counts.insert(current_fn.clone(), cur_count + 1)
+                    }
+                }
+            }
+            i += 1
+            continue
+        }
+
+        // Handle non-binding `is .Some` <-> `is .None` and `is .Ok` <-> `is .Err` (PatternFlip)
+        if tok.kind == .Ident && tok.text == "is" && kind_allowed(kinds, .PatternFlip) {
+            if !is_line_ignored(ignore_all, ignore_kinds, tok.line, .PatternFlip) {
+                if next_sig(tokens.view_of(), i) is .Some(di) && tokens[di].kind == .Dot {
+                    if next_sig(tokens.view_of(), di) is .Some(vi) && tokens[vi].kind == .Ident {
+                        // Only flip when NOT followed by `(` (so we never break bound variables like `.Some(v)`)
+                        let vt = tokens[vi].text
+                        let has_payload = vt != "None" && match next_sig(tokens.view_of(), vi) {
+                            .Some(after_i) => tokens[after_i].kind == .LParen
+                            .None => false
+                        }
+                        if !has_payload {
+                            let flipped = if vt == "None" { "Some(_)" }
+                                else if vt == "Some" { "None" }
+                                else if vt == "Ok" { "Err(_)" }
+                                else if vt == "Err" { "Ok(_)" }
+                                else { "" }
+                            if !flipped.is_empty() {
+                                let cur_count = fn_counts.lookup(current_fn) ?? 0
+                                if max_per_fn == 0 || cur_count < max_per_fn {
+                                    let ps = tokens[vi].start
+                                    let pe = tokens[vi].end
+                                    let (orig_line, mut_line) = build_mutated_line(src, ps, pe, flipped)
+                                    mutants.push(Mutant {
+                                        id: next_id
+                                        file: file.clone()
+                                        fn_name: current_fn.clone()
+                                        qualified_fn: qualified_fn.clone()
+                                        line: tokens[vi].line
+                                        col: tokens[vi].col
+                                        start: ps
+                                        end: pe
+                                        kind: .PatternFlip
+                                        original: vt.clone()
+                                        replacement: flipped
+                                        line_text: orig_line
+                                        mutated_line_text: mut_line
+                                    })
+                                    next_id += 1
+                                    fn_counts.insert(current_fn.clone(), cur_count + 1)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1
+            continue
+        }
+
+        // Single-token candidates
         let candidates: Vec<(MutationKind, str)> = []
 
         match tok.kind {
@@ -532,9 +800,29 @@ pub fn plan_mutations(
             .OrOr => {
                 candidates.push((.LogicOp, "&&"))
             }
+            .Shl => {
+                candidates.push((.BitwiseOp, ">>"))
+            }
+            .Shr => {
+                candidates.push((.BitwiseOp, "<<"))
+            }
+            .Amp => {
+                if prev_sig(tokens.view_of(), i) is .Some(pi) && can_end_expr(tokens[pi]) {
+                    candidates.push((.BitwiseOp, "|"))
+                }
+            }
+            .Pipe => {
+                if prev_sig(tokens.view_of(), i) is .Some(pi) && can_end_expr(tokens[pi]) {
+                    candidates.push((.BitwiseOp, "&"))
+                }
+            }
+            .Caret => {
+                if prev_sig(tokens.view_of(), i) is .Some(pi) && can_end_expr(tokens[pi]) {
+                    candidates.push((.BitwiseOp, "&"))
+                }
+            }
             .DotDot => {
                 if !is_rest_dotdot(tokens.view_of(), i) {
-                    // Only mutate `..` to `..=` in `for` loops (not slice indexing `[a..b]`)
                     let in_for_line = false
                     let j = i
                     while j > 0 && tokens[j - 1].kind != .Newline {
@@ -558,7 +846,6 @@ pub fn plan_mutations(
                 }
             }
             .Minus => {
-                // Only mutate binary subtraction, never unary negation (`-1`, `return -x`)
                 if prev_sig(tokens.view_of(), i) is .Some(pi) && can_end_expr(tokens[pi]) {
                     candidates.push((.ArithOp, "+"))
                 }
@@ -585,7 +872,6 @@ pub fn plan_mutations(
                 candidates.push((.ArithOp, "+="))
             }
             .Bang => {
-                // Unary `!expr` -> `expr` (replace `!` with empty string)
                 let is_prefix = match prev_sig(tokens.view_of(), i) {
                     .None => true
                     .Some(pi) => !can_end_expr(tokens[pi])
@@ -607,6 +893,7 @@ pub fn plan_mutations(
         for cand in candidates {
             let (mk, repl) = cand
             if !kind_allowed(kinds, mk) { continue }
+            if is_line_ignored(ignore_all, ignore_kinds, tok.line, mk) { continue }
             let cur_count = fn_counts.lookup(current_fn) ?? 0
             if max_per_fn > 0 && cur_count >= max_per_fn { continue }
 
@@ -615,6 +902,7 @@ pub fn plan_mutations(
                 id: next_id
                 file: file.clone()
                 fn_name: current_fn.clone()
+                qualified_fn: qualified_fn.clone()
                 line: tok.line
                 col: tok.col
                 start: tok.start

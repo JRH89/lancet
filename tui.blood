@@ -1,0 +1,385 @@
+namespace lancet
+
+/// Active filter tab in `lancet ui`.
+@derive(Copy, Eq, Show)
+pub enum TuiFilter {
+    All
+    Survived
+    Caught
+    Other
+}
+
+/// Returns the display label for a TUI filter.
+pub fn TuiFilter.label(f: TuiFilter) -> str {
+    match f {
+        .All => "ALL"
+        .Survived => "SURVIVED"
+        .Caught => "CAUGHT"
+        .Other => "OTHER"
+    }
+}
+
+/// Interactive TUI state (pure data so layout and navigation can be tested headless).
+pub struct TuiState {
+    pub summary: RunSummary
+    pub filter: TuiFilter = .All
+    pub selected: u64 = 0
+    pub scroll: u64 = 0
+    pub rows: u64 = 30
+    pub cols: u64 = 100
+    pub status_msg: str = "Ready — press 'r' to re-run selected mutant, 'q' to quit"
+}
+
+/// Checks if a result matches the current TUI filter.
+pub fn matches_tui_filter(f: TuiFilter, o: Outcome) -> bool {
+    match f {
+        .All => true
+        .Survived => o == .Survived
+        .Caught => o == .Killed || o == .Timeout
+        .Other => o == .CompileError || o == .Uncovered
+    }
+}
+
+/// Returns the indices into `summary.results` visible under `state.filter`.
+pub fn tui_visible_indices(state: TuiState) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    for r in state.summary.results {
+        if matches_tui_filter(state.filter, r.outcome) {
+            out.push(i)
+        }
+        i += 1
+    }
+    out
+}
+
+/// Truncates a string to at most `max_len` bytes on a UTF-8 boundary.
+priv fn trunc_str(s: str, max_len: u64) -> str {
+    if s.len() <= max_len { return s.clone() }
+    if max_len <= 3 { return "" }
+    let cut = s.floor_char_boundary(max_len - 3)
+    let raw = std.bytes.of_str(s)
+    let b = std.bytes.Bytes.with_capacity(cut + 3)
+    b.push_bytes(raw.view_of()[0..cut])
+    b.push_str("...")
+    b.to_str() ?? ""
+}
+
+/// Returns the colored outcome badge for the TUI list.
+priv fn outcome_badge(o: Outcome) -> str {
+    match o {
+        .Survived => "\x1b[1;31m[SURV]\x1b[0m"
+        .Killed => "\x1b[32m[KILL]\x1b[0m"
+        .Timeout => "\x1b[33m[TIME]\x1b[0m"
+        .CompileError => "\x1b[2m[UNVB]\x1b[0m"
+        .Uncovered => "\x1b[2m[UNCV]\x1b[0m"
+    }
+}
+
+/// Renders one complete ANSI frame for `lancet ui`.
+pub fn render_tui_frame(state: TuiState) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    let s = state.summary
+    let score = format_score(s.score_tenths())
+    let caught = s.killed + s.timed_out
+    let tested = caught + s.survived
+    let visible = tui_visible_indices(state)
+
+    // Home cursor + clear screen
+    out.push_str("\x1b[H\x1b[2J")
+
+    // Top banner
+    out.push_str("\x1b[1;44;37m lancet v$VERSION \x1b[0m ")
+    out.push_str("\x1b[1mScore: $score\x1b[0m ($caught/$tested)  ")
+    out.push_str("\x1b[32mKilled:${s.killed}\x1b[0m ")
+    out.push_str("\x1b[31mSurvived:${s.survived}\x1b[0m ")
+    out.push_str("\x1b[2mUnviable:${s.unviable} Uncov:${s.uncovered} Cached:${s.cache_hits}\x1b[0m  ")
+    out.push_str("\x1b[1;36m[${state.filter.label()}:${visible.len()}]\x1b[0m\r\n")
+
+    let list_height = if state.rows > 16 { state.rows - 14 } else { 6 }
+    let width = if state.cols > 20 { state.cols } else { 80 }
+
+    // Divider
+    out.push_str("\x1b[2m")
+    for _ in 0..width { out.push_str("-") }
+    out.push_str("\x1b[0m\r\n")
+
+    // Mutant list pane
+    if visible.len() == 0 {
+        out.push_str("  \x1b[2m(no mutants match filter '${state.filter.label()}')\x1b[0m\r\n")
+        for _ in 1..list_height { out.push_str("\r\n") }
+    } else {
+        let start = if state.scroll < visible.len() { state.scroll } else { 0 }
+        let row_idx: u64 = 0
+        while row_idx < list_height {
+            let vi = start + row_idx
+            if vi >= visible.len() {
+                out.push_str("\r\n")
+                row_idx += 1
+                continue
+            }
+            let r = s.results[visible[vi]]
+            let m = r.mutant
+            let is_sel = vi == state.selected
+            let badge = outcome_badge(r.outcome)
+            let repl = if m.replacement.is_empty() { "<del>" } else { m.replacement }
+            let cache_tag = if r.from_cache { " (cached)" } else { "" }
+            let label = "#${m.id} ${m.file}:${m.line} ${m.fn_name} [${m.kind.slug()}] `${m.original}` -> `${repl}`$cache_tag"
+            let clipped = trunc_str(label, if width > 12 { width - 11 } else { 40 })
+            if is_sel {
+                out.push_str("\x1b[7m> ")
+                out.push_str(badge)
+                out.push_str("\x1b[7m ")
+                out.push_str(clipped)
+                out.push_str("\x1b[0m\r\n")
+            } else {
+                out.push_str("  ")
+                out.push_str(badge)
+                out.push_str(" ")
+                out.push_str(clipped)
+                out.push_str("\r\n")
+            }
+            row_idx += 1
+        }
+    }
+
+    // Inspector divider
+    out.push_str("\x1b[2m")
+    for _ in 0..width { out.push_str("-") }
+    out.push_str("\x1b[0m\r\n")
+
+    // Inspector pane for selected mutant
+    if visible.len() > 0 && state.selected < visible.len() {
+        let r = s.results[visible[state.selected]]
+        let m = r.mutant
+        let repl = if m.replacement.is_empty() { "<remove>" } else { m.replacement }
+        let sym = if m.qualified_fn.is_empty() { m.fn_name } else { m.qualified_fn }
+        out.push_str("\x1b[1mSelected #${m.id}\x1b[0m  ${outcome_badge(r.outcome)}  \x1b[36m${m.file}:${m.line}:${m.col}\x1b[0m  fn=\x1b[1m$sym\x1b[0m  kind=\x1b[33m${m.kind.slug()}\x1b[0m\r\n")
+        let info = if !r.killed_by.is_empty() {
+            "Killed by: ${r.killed_by} (${r.elapsed_ms}ms)"
+        } else if !r.detail.is_empty() {
+            "Detail: ${r.detail} (${r.elapsed_ms}ms)"
+        } else if r.from_cache {
+            "Loaded from incremental cone cache"
+        } else {
+            "Mutation: `${m.original}` -> `${repl}` (${r.elapsed_ms}ms)"
+        }
+        out.push_str("  \x1b[2m${trunc_str(info, width - 3)}\x1b[0m\r\n")
+        out.push_str("  \x1b[31m- ${trunc_str(m.line_text, width - 5)}\x1b[0m\r\n")
+        out.push_str("  \x1b[32m+ ${trunc_str(m.mutated_line_text, width - 5)}\x1b[0m\r\n")
+    } else {
+        out.push_str("  \x1b[2mNo mutant selected.\x1b[0m\r\n\r\n\r\n\r\n")
+    }
+
+    // Status + Keybindings footer
+    out.push_str("\x1b[2m")
+    for _ in 0..width { out.push_str("-") }
+    out.push_str("\x1b[0m\r\n")
+    out.push_str(" \x1b[33m${trunc_str(state.status_msg, width - 2)}\x1b[0m\r\n")
+    out.push_str("\x1b[7m [j/k ↑/↓] Move  [g/G] Top/End  [s] Survived  [c] Caught  [a] All  [u] Other  [r] Re-run  [q] Quit \x1b[0m")
+
+    out.to_str() ?? ""
+}
+
+/// Applies one navigation/filter action to `TuiState`. Returns `true` if user requested quit.
+pub fn step_tui_key(mut state: TuiState, key: u8) -> bool {
+    let visible = tui_visible_indices(state)
+    let list_height = if state.rows > 16 { state.rows - 14 } else { 6 }
+
+    if key == 'q' || key == 3 {
+        return true
+    }
+    if key == 'a' {
+        state.filter = .All
+        state.selected = 0
+        state.scroll = 0
+        state.status_msg = "Showing all mutants"
+        return false
+    }
+    if key == 's' {
+        state.filter = .Survived
+        state.selected = 0
+        state.scroll = 0
+        state.status_msg = "Showing surviving mutants only"
+        return false
+    }
+    if key == 'c' {
+        state.filter = .Caught
+        state.selected = 0
+        state.scroll = 0
+        state.status_msg = "Showing caught (killed + timeout) mutants"
+        return false
+    }
+    if key == 'u' {
+        state.filter = .Other
+        state.selected = 0
+        state.scroll = 0
+        state.status_msg = "Showing unviable and uncovered mutants"
+        return false
+    }
+    if key == 'j' || key == 'B' {
+        if visible.len() > 0 && state.selected + 1 < visible.len() {
+            state.selected += 1
+            if state.selected >= state.scroll + list_height {
+                state.scroll = state.selected - list_height + 1
+            }
+        }
+        return false
+    }
+    if key == 'k' || key == 'A' {
+        if state.selected > 0 {
+            state.selected -= 1
+            if state.selected < state.scroll {
+                state.scroll = state.selected
+            }
+        }
+        return false
+    }
+    if key == 'g' {
+        state.selected = 0
+        state.scroll = 0
+        return false
+    }
+    if key == 'G' {
+        if visible.len() > 0 {
+            state.selected = visible.len() - 1
+            if state.selected >= list_height {
+                state.scroll = state.selected - list_height + 1
+            } else {
+                state.scroll = 0
+            }
+        }
+        return false
+    }
+    false
+}
+
+/// Recomputes `RunSummary` aggregate counters after an interactive mutant re-run.
+priv fn retally_summary(mut s: RunSummary) {
+    let killed: u64 = 0
+    let survived: u64 = 0
+    let unviable: u64 = 0
+    let timed_out: u64 = 0
+    let uncovered: u64 = 0
+    for r in s.results {
+        match r.outcome {
+            .Killed => killed += 1
+            .Survived => survived += 1
+            .CompileError => unviable += 1
+            .Timeout => timed_out += 1
+            .Uncovered => uncovered += 1
+        }
+    }
+    s.killed = killed
+    s.survived = survived
+    s.unviable = unviable
+    s.timed_out = timed_out
+    s.uncovered = uncovered
+}
+
+/// Restores terminal state cleanly when exiting `lancet ui`.
+priv fn cleanup_tty(move fd: std.os.Fd, orig_mode: std.sys.TtyMode) needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty } {
+    try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str("\x1b[?25h\x1b[?1049l").view_of())?
+    } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("lancet: tty reset error: $kind")
+    }
+    try {
+        std.sys.Tty.restore(fd, orig_mode)?
+    } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("lancet: tty restore error: $kind")
+    }
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Launches the interactive full-screen `lancet ui` mutation explorer on `/dev/tty`.
+pub fn run_tui(
+    move summary: RunSummary,
+    cfg: RunConfig,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open("/dev/tty", std.sys.OpenHow.ReadWrite)?
+    let orig_mode = try {
+        std.sys.Tty.raw_mode(fd)?
+    } catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        }
+    }
+    defer cleanup_tty(move fd, orig_mode)
+
+    // Enter alternate screen and hide cursor
+    std.sys.Fs.write_all(fd, std.bytes.of_str("\x1b[?1049h\x1b[?25l").view_of())?
+
+    let initial_filter = if summary.survived > 0 { TuiFilter.Survived } else { TuiFilter.All }
+    let state = TuiState {
+        summary: move summary
+        filter: initial_filter
+        status_msg: if initial_filter == .Survived {
+            "Showing survivors first — press 'a' for all, 'r' to re-run, 'q' to quit"
+        } else {
+            "All mutants caught! Press 'r' to re-run selected, 'q' to quit"
+        }
+    }
+
+    let in_buf = std.bytes.Bytes.with_capacity(16)
+    while true {
+        if (try std.sys.Tty.winsize(fd)).ok() is .Some(ws) {
+            state.rows = ws.rows.to_u64()
+            state.cols = ws.cols.to_u64()
+        }
+        let frame = render_tui_frame(state)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(frame).view_of())?
+
+        in_buf.clear()
+        let n = std.sys.Fs.read_some(fd, mut in_buf)?
+        if n == 0 { break }
+        let bytes = in_buf.view_of()
+
+        // Parse ESC sequences (arrow keys `\x1b[A` / `\x1b[B`) or bare keys
+        let key: u8 = if bytes[0] == 27 && bytes.len() >= 3 && bytes[1] == '[' {
+            bytes[2]
+        } else if bytes[0] == 27 && bytes.len() == 1 {
+            'q'
+        } else {
+            bytes[0]
+        }
+
+        if key == 'r' {
+            let visible = tui_visible_indices(state)
+            if visible.len() > 0 && state.selected < visible.len() {
+                let target_idx = visible[state.selected]
+                let m = state.summary.results[target_idx].mutant.clone()
+                state.status_msg = "Re-running mutant #${m.id} (${m.file}:${m.line})..."
+                let busy = render_tui_frame(state)
+                std.sys.Fs.write_all(fd, std.bytes.of_str(busy).view_of())?
+
+                let rerun_res = try {
+                    let updated = rerun_single_mutant(
+                        state.summary.root,
+                        m,
+                        cfg.timeout_sec,
+                        cfg.engine,
+                        cfg.symbol_targeting,
+                    )?
+                    let label = updated.outcome.label()
+                    let ms = updated.elapsed_ms
+                    let _ = std.mem.replace(mut state.summary.results[target_idx], updated)
+                    retally_summary(mut state.summary)
+                    "Re-ran #${m.id}: $label (${ms}ms)"
+                } catch {
+                    LancetError { message } => "Re-run failed: $message"
+                    std.sys.IoError { kind, .. } => "Re-run I/O error: $kind"
+                    std.Malformed { .. } => "Re-run failed: invalid UTF-8"
+                }
+                state.status_msg = rerun_res
+            }
+            continue
+        }
+
+        if step_tui_key(mut state, key) {
+            break
+        }
+    }
+    0
+}

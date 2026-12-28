@@ -1,8 +1,8 @@
 namespace lancet
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "1.0.0"
 
-/// Error raised by Lancet CLI, discovery, or runner operations.
+/// Error raised by Lancet CLI, discovery, config, or runner operations.
 @derive(Show)
 pub struct LancetError {
     pub message: str
@@ -55,6 +55,8 @@ pub enum TokenKind {
     StarEq
     SlashEq
     Bang
+    Shl
+    Shr
     // Other operators
     Eq
     Amp
@@ -84,6 +86,9 @@ pub enum MutationKind {
     BoolLit
     ArithOp
     UnaryNot
+    CondForce
+    PatternFlip
+    BitwiseOp
 }
 
 /// Returns the short CLI/JSON name for a mutation category.
@@ -96,6 +101,9 @@ pub fn MutationKind.slug(k: MutationKind) -> str {
         .BoolLit => "bool"
         .ArithOp => "arith"
         .UnaryNot => "not"
+        .CondForce => "cond"
+        .PatternFlip => "pattern"
+        .BitwiseOp => "bitwise"
     }
 }
 
@@ -109,6 +117,9 @@ pub fn parse_mutation_kind(s: str) -> Option<MutationKind> {
     if lower == "bool" || lower == "bool_lit" { return .Some(.BoolLit) }
     if lower == "arith" || lower == "arith_op" { return .Some(.ArithOp) }
     if lower == "not" || lower == "unary_not" { return .Some(.UnaryNot) }
+    if lower == "cond" || lower == "cond_force" { return .Some(.CondForce) }
+    if lower == "pattern" || lower == "pattern_flip" { return .Some(.PatternFlip) }
+    if lower == "bitwise" || lower == "bitwise_op" { return .Some(.BitwiseOp) }
     .None
 }
 
@@ -117,6 +128,7 @@ pub struct Mutant {
     pub id: u64
     pub file: str
     pub fn_name: str
+    pub qualified_fn: str = ""
     pub line: u64
     pub col: u64
     pub start: u64
@@ -149,6 +161,16 @@ pub fn Outcome.label(o: Outcome) -> str {
     }
 }
 
+/// Parses a serialized outcome label back to an `Outcome`.
+pub fn parse_outcome(s: str) -> Option<Outcome> {
+    if s == "killed" { return .Some(.Killed) }
+    if s == "survived" { return .Some(.Survived) }
+    if s == "unviable" { return .Some(.CompileError) }
+    if s == "timeout" { return .Some(.Timeout) }
+    if s == "uncovered" { return .Some(.Uncovered) }
+    .None
+}
+
 /// Full execution record for one mutant.
 pub struct MutantResult {
     pub mutant: Mutant
@@ -156,6 +178,7 @@ pub struct MutantResult {
     pub elapsed_ms: u64
     pub killed_by: str
     pub detail: str
+    pub from_cache: bool = false
 }
 
 /// Function metadata discovered from `blood map --sig --json`.
@@ -179,15 +202,22 @@ pub enum OutputFormat {
 /// Configuration for a Lancet mutation scan or run.
 pub struct RunConfig {
     pub root: str = "."
+    pub config_path: str = ""
     pub file_filter: str = ""
     pub fn_filter: str = ""
+    pub exclude_files: Vec<str> = []
+    pub exclude_fns: Vec<str> = []
     pub kinds: Vec<MutationKind> = []
     pub limit: u64 = 0
     pub max_per_fn: u64 = 0
     pub timeout_sec: u64 = 15
+    pub jobs: u64 = 1
     pub engine: str = ""
     pub only_diff: bool = false
     pub skip_uncovered: bool = true
+    pub symbol_targeting: bool = true
+    pub use_cache: bool = true
+    pub clear_cache: bool = false
     pub format: OutputFormat = .Text
     pub color: bool = true
     pub verbose: bool = false
@@ -206,6 +236,8 @@ pub struct RunSummary {
     pub unviable: u64
     pub timed_out: u64
     pub uncovered: u64
+    pub cache_hits: u64 = 0
+    pub jobs_used: u64 = 1
     pub elapsed_ms: u64
     pub baseline_ms: u64
     pub results: Vec<MutantResult>

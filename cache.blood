@@ -1,0 +1,147 @@
+namespace lancet
+
+/// Cached verdict for a single mutant keyed by content + reaching-test cone fingerprint.
+pub struct CachedVerdict {
+    pub outcome: Outcome
+    pub killed_by: str
+    pub detail: str
+    pub elapsed_ms: u64
+}
+
+/// Converts a u64 into a 16-char lowercase hex string.
+pub fn u64_to_hex(v: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(16)
+    let shift: u64 = 60
+    while true {
+        let nib = (v >> shift) & 15
+        out.push_byte(digits.byte(nib))
+        if shift == 0 { break }
+        shift -= 4
+    }
+    out.to_str() ?? "0000000000000000"
+}
+
+/// Computes a stable cache key for a mutant given its source, reaching-test cone hash, and engine.
+pub fn mutant_cache_key(
+    m: Mutant,
+    file_src: str,
+    cones_fingerprint: str,
+    engine: str,
+) -> str {
+    let h = std.hash.Xxh64.new(0x4c41_4e43_4554_0001u64)
+    h.update(std.bytes.of_str(VERSION).view_of())
+    h.update(std.bytes.of_str("\0").view_of())
+    h.update(std.bytes.of_str(m.file).view_of())
+    h.update(std.bytes.of_str("\0").view_of())
+    h.update(std.bytes.of_str(m.qualified_fn).view_of())
+    h.update(std.bytes.of_str("\0").view_of())
+    let span_str = "${m.start}:${m.end}:${m.kind.slug()}:${m.original}:${m.replacement}"
+    h.update(std.bytes.of_str(span_str).view_of())
+    h.update(std.bytes.of_str("\0").view_of())
+    h.update(std.bytes.of_str(file_src).view_of())
+    h.update(std.bytes.of_str("\0").view_of())
+    h.update(std.bytes.of_str(cones_fingerprint).view_of())
+    h.update(std.bytes.of_str("\0").view_of())
+    h.update(std.bytes.of_str(engine).view_of())
+    u64_to_hex(h.finish())
+}
+
+/// Resolves the cache file path under `$XDG_CACHE_HOME/lancet` or `$HOME/.cache/lancet`.
+pub fn resolve_cache_path(abs_root: str) -> Option<str> needs { std.sys.Env } {
+    let base = match std.sys.Env.var_non_empty("XDG_CACHE_HOME") {
+        .Some(xdg) => std.path.join(xdg, "lancet")
+        .None => match std.sys.Env.var_non_empty("HOME") {
+            .Some(home) => std.path.join(std.path.join(home, ".cache"), "lancet")
+            .None => return .None
+        }
+    }
+    let root_hash = u64_to_hex(std.hash.xxh64(std.bytes.of_str(abs_root).view_of(), 0x4c41_4e43u64))
+    .Some(std.path.join(base, "$root_hash.json"))
+}
+
+/// Parses a cache JSON string into a map of `cache_key -> CachedVerdict`.
+pub fn parse_cache_json(text: str) -> Map<str, CachedVerdict> {
+    let out: Map<str, CachedVerdict> = Map.new()
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return out }
+    let raw = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(raw.view_of())
+    let entries_res = try cur.opt_field("entries")
+    let .Ok(.Some(entries)) = entries_res else { return out }
+    let iter = entries
+    while true {
+        let next_res = try iter.next_elem()
+        let .Ok(opt_elem) = next_res else { break }
+        let .Some(elem) = opt_elem else { break }
+        let key = elem.str_or("k", "") ?? ""
+        let outcome_str = elem.str_or("o", "") ?? ""
+        if key.is_empty() { continue }
+        let .Some(outcome) = parse_outcome(outcome_str) else { continue }
+        let killed_by = elem.str_or("b", "") ?? ""
+        let detail = elem.str_or("d", "") ?? ""
+        let elapsed_ms = elem.u64_or("ms", 0) ?? 0
+        out.insert(key, CachedVerdict { outcome, killed_by, detail, elapsed_ms })
+    }
+    out
+}
+
+/// Serializes the cache map into compact JSON.
+pub fn encode_cache_json(cache: Map<str, CachedVerdict>) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("{\"version\":")
+    std.json.push_str(mut out, VERSION)
+    out.push_str(",\"entries\":[")
+    let first = true
+    let keys = cache.keys_view()
+    for k in keys {
+        if cache.lookup(k) is .Some(v) {
+            if !first { out.push_str(",") }
+            first = false
+            out.push_str("{\"k\":")
+            std.json.push_str(mut out, k)
+            out.push_str(",\"o\":")
+            std.json.push_str(mut out, v.outcome.label())
+            out.push_str(",\"b\":")
+            std.json.push_str(mut out, v.killed_by)
+            out.push_str(",\"d\":")
+            std.json.push_str(mut out, v.detail)
+            out.push_str(",\"ms\":")
+            out.push_u64(v.elapsed_ms)
+            out.push_str("}")
+        }
+    }
+    out.push_str("]}\n")
+    out.to_str() ?? ""
+}
+
+/// Loads the persistent verdict cache for `abs_root` (returns empty map on miss or error).
+pub fn load_verdict_cache(
+    abs_root: str,
+    clear_cache: bool,
+) -> Map<str, CachedVerdict> needs { std.sys.Env, std.sys.Fs } {
+    if clear_cache { return Map.new() }
+    let .Some(path) = resolve_cache_path(abs_root) else { return Map.new() }
+    let exists = std.sys.Fs.exists(path) ?? false
+    if !exists { return Map.new() }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return Map.new()
+        std.Malformed { .. } => return Map.new()
+    }
+    parse_cache_json(text)
+}
+
+/// Persists the verdict cache to disk under `~/.cache/lancet/` (best-effort).
+pub fn save_verdict_cache(
+    abs_root: str,
+    cache: Map<str, CachedVerdict>,
+) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = resolve_cache_path(abs_root) else { return }
+    if (try std.path.parent(path)).ok() is .Some(dir) {
+        let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => return }
+    }
+    let payload = encode_cache_json(cache)
+    let _ = try { std.sys.write_text(path, payload)? } catch { std.sys.IoError { .. } => return }
+}

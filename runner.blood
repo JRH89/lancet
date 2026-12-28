@@ -1,10 +1,10 @@
 namespace lancet
 
-/// Recursively copies a Blood project tree into an isolated shadow workspace,
-/// skipping build artifacts and version-control directories.
-priv fn copy_project_tree(
+/// Recursively copies a directory tree, skipping `.git`, `.blood`, `target`, etc.
+priv fn copy_dir_tree(
     src_root: str,
     dst_root: str,
+    skip_vcs: bool,
 ) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(dst_root)?
     let entries = std.sys.Fs.list(src_root)?
@@ -14,8 +14,8 @@ priv fn copy_project_tree(
         let dst_path = std.path.join(dst_root, e.name)
         match e.kind {
             .Dir => {
-                if !should_skip_dir(e.name) {
-                    copy_project_tree(src_path, dst_path)?
+                if !skip_vcs || !should_skip_dir(e.name) {
+                    copy_dir_tree(src_path, dst_path, skip_vcs)?
                 }
             }
             .File => {
@@ -63,7 +63,6 @@ pub fn classify_blood_test_output(
         let raw = std.bytes.of_str(json_str)
         let cur = std.json.Cursor.new(raw.view_of())
 
-        // Check for compiler diagnostics or refusal
         let diag_res = try cur.opt_field("diagnostics")
         if diag_res is .Ok(.Some(_)) {
             return (.CompileError, "", "compiler rejected mutant")
@@ -85,7 +84,6 @@ pub fn classify_blood_test_output(
             return (.CompileError, "", "mutant refused by checker")
         }
 
-        // Inspect choices for failing/timed-out test name and detail
         let killed_by = ""
         let detail = ""
         let saw_timeout = false
@@ -123,7 +121,7 @@ pub fn classify_blood_test_output(
         }
         if picked == 0 {
             if exit_code == 0 || exit_code == 2 {
-                return (.Uncovered, "", "no tests reach this file")
+                return (.Uncovered, "", "no tests reach this target")
             }
             return (.CompileError, "", "mutant failed to check")
         }
@@ -135,7 +133,6 @@ pub fn classify_blood_test_output(
         }
     }
 
-    // Fallback classification when JSON was not emitted (e.g., syntax/check error on stderr)
     if stderr.contains("[load]") || stderr.contains("[check]") || stderr.contains("rejected") ||
         stderr.contains("syntax_error") || stderr.contains("type_mismatch") ||
         stdout.contains("rejected") {
@@ -180,7 +177,6 @@ priv fn warm_shadow_store(
         fail LancetError { message: "baseline test suite timed out" }
     }
     if code != 0 {
-        // Check if there are simply 0 tests vs failing tests
         let snippet = if !out.stderr.trim().is_empty() { out.stderr.trim() } else { out.stdout.trim() }
         fail LancetError {
             message: "baseline `blood test` failed (exit $code): $snippet"
@@ -189,12 +185,14 @@ priv fn warm_shadow_store(
     (std.perf.now_ns() - start_ns) / 1_000_000
 }
 
-/// Executes a single mutant inside the warmed shadow workspace, always restoring the original file.
-priv fn execute_mutant(
+/// Executes a single mutant inside a shadow workspace targeting `test_target` (qualified symbol or file),
+/// always restoring the original file afterwards.
+pub fn execute_single_mutant(
     work_dir: str,
     store_dir: str,
     m: Mutant,
     orig_src: str,
+    test_target: str,
     timeout_sec: u64,
     engine: str,
 ) -> MutantResult needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
@@ -215,14 +213,13 @@ priv fn execute_mutant(
         std.text.push_u64(mut ts, timeout_sec)
         std.sys.arg(mut cmd, "--timeout")
         std.sys.arg(mut cmd, ts)
-        // Hard process-level watchdog slightly above blood's per-test timeout
         cmd.timeout_ns = (timeout_sec + 10) * 1_000_000_000
     }
     if !engine.is_empty() {
         std.sys.arg(mut cmd, "--engine")
         std.sys.arg(mut cmd, engine)
     }
-    std.sys.arg(mut cmd, m.file)
+    std.sys.arg(mut cmd, test_target)
     cmd.cwd = work_dir.clone()
 
     let run_res = try std.sys.Process.run_status(cmd)
@@ -262,16 +259,63 @@ priv fn emit_progress(
     survived: u64,
     unviable: u64,
     m: Mutant,
+    target_label: str,
 ) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(
-        "  [$done/$total] killed=$killed survived=$survived unviable=$unviable  ${m.file}:${m.line} (${m.fn_name})"
+        "  [$done/$total] killed=$killed survived=$survived unviable=$unviable  ${m.file}:${m.line} ($target_label)"
     )
 }
 
-/// Runs the complete mutation-testing pipeline in an isolated shadow workspace.
+/// Work item prepared before execution (after symbol reachability & cache lookup).
+priv struct PlannedWork {
+    index: u64
+    mutant: Mutant
+    test_target: str
+    cache_key: str
+    orig_src: str
+}
+
+/// Result returned by a worker for one work item.
+priv struct WorkerItemResult {
+    index: u64
+    cache_key: str
+    result: MutantResult
+}
+
+/// Re-runs one specific mutant on-demand in a fresh isolated shadow workspace (used by `lancet ui`).
+pub fn rerun_single_mutant(
+    abs_root: str,
+    m: Mutant,
+    timeout_sec: u64,
+    engine: str,
+    symbol_targeting: bool,
+) -> MutantResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, LancetError } {
+    let tmp = std.r#test.TempDir.with_prefix("lancet-re-")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let work_dir = tmp.join("work")?
+    let store_dir = tmp.join("store")?
+    copy_dir_tree(abs_root, work_dir, true)?
+    std.sys.Fs.make_dir_all(store_dir)?
+    let _ = warm_shadow_store(work_dir, store_dir, timeout_sec, engine)?
+
+    let orig_src = std.sys.Fs.read_text(std.path.join(work_dir, m.file))?
+    let target = if symbol_targeting && !m.qualified_fn.is_empty() {
+        if query_target_reachability(work_dir, store_dir, m.qualified_fn) is .Some(r) && r.test_count > 0 {
+            m.qualified_fn.clone()
+        } else {
+            m.file.clone()
+        }
+    } else {
+        m.file.clone()
+    }
+    execute_single_mutant(work_dir, store_dir, m, orig_src, target, timeout_sec, engine)?
+}
+
+/// Runs the complete mutation-testing pipeline with symbol-level targeting,
+/// cone-hash incremental caching, and parallel `--jobs` shadow workers.
 pub fn run_mutations(
     cfg: RunConfig,
-) -> RunSummary needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, LancetError } {
+) -> RunSummary needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, LancetError } {
     let total_start_ns = std.perf.now_ns()
     let abs_root = std.sys.Fs.resolve(cfg.root)?
     let resolved_cfg = RunConfig { root: abs_root.clone(), ..cfg.clone() }
@@ -288,89 +332,311 @@ pub fn run_mutations(
             unviable: 0
             timed_out: 0
             uncovered: 0
+            cache_hits: 0
+            jobs_used: 1
             elapsed_ms: (std.perf.now_ns() - total_start_ns) / 1_000_000
             baseline_ms: 0
             results: []
         }
     }
 
-    // Create isolated temporary directory with shadow workspace + warm store
     let tmp = std.r#test.TempDir.with_prefix("lancet-")?
     defer std.r#test.TempDir.close_quiet(move tmp)
 
-    let work_dir = tmp.join("work")?
-    let store_dir = tmp.join("store")?
-    copy_project_tree(abs_root, work_dir)?
-    std.sys.Fs.make_dir_all(store_dir)?
+    let work0 = tmp.join("work-0")?
+    let store0 = tmp.join("store-0")?
+    copy_dir_tree(abs_root, work0, true)?
+    std.sys.Fs.make_dir_all(store0)?
 
     let show_progress = !cfg.quiet_progress && cfg.format == .Text
+    let req_jobs = if cfg.jobs == 0 { std.tasks.Tasks.width() } else { cfg.jobs }
+    let jobs_cap = if req_jobs == 0 { 1 } else if req_jobs > 16 { 16 } else { req_jobs }
+
     if show_progress {
-        std.sys.Stdio.eprintln("lancet: warming incremental store & checking baseline ($total_planned mutants planned)...")
+        std.sys.Stdio.eprintln(
+            "lancet: warming incremental store & checking baseline ($total_planned mutants, jobs=$jobs_cap)..."
+        )
     }
 
-    let baseline_ms = warm_shadow_store(work_dir, store_dir, cfg.timeout_sec, cfg.engine)?
+    let baseline_ms = warm_shadow_store(work0, store0, cfg.timeout_sec, cfg.engine)?
     if show_progress {
         std.sys.Stdio.eprintln("lancet: baseline passed in ${baseline_ms}ms")
     }
 
-    // Pre-check per-file test reachability so uncovered files don't waste runs
-    let file_test_counts: Map<str, u64> = Map.new()
-    if cfg.skip_uncovered {
-        let checked_files: Set<str> = Set.new()
-        for m in mutants {
-            if !checked_files.contains(m.file) {
-                let _ = checked_files.insert(m.file.clone())
-                if count_tests_for_file(work_dir, store_dir, m.file) is .Some(cnt) {
-                    file_test_counts.insert(m.file.clone(), cnt)
+    // Discover compiler-known symbols so symbol-level targeting only probes valid symbols
+    let known_syms: Set<str> = Set.new()
+    if cfg.symbol_targeting {
+        let funcs = discover_functions(work0, store0)
+        for f in funcs {
+            let _ = known_syms.insert(f.name.clone())
+        }
+    }
+
+    // Resolve reachability + cone fingerprint per target (symbol when possible, else file)
+    let reach_cache: Map<str, TargetReachability> = Map.new()
+    let reach_tried: Set<str> = Set.new()
+
+    // Load persistent verdict cache
+    let verdict_cache = if cfg.use_cache {
+        load_verdict_cache(abs_root, cfg.clear_cache)
+    } else {
+        Map.new()
+    }
+
+    let slot_results: Vec<Option<MutantResult>> = []
+    for _ in 0..total_planned {
+        slot_results.push(.None)
+    }
+    let work_queue: Vec<PlannedWork> = []
+    let cache_hits: u64 = 0
+
+    let idx: u64 = 0
+    for m in mutants {
+        let orig_src = sources.lookup(m.file) ?? ""
+
+        // Choose tightest target: qualified symbol if known to compiler, else file
+        let target = if cfg.symbol_targeting && !m.qualified_fn.is_empty() && known_syms.contains(m.qualified_fn) {
+            m.qualified_fn.clone()
+        } else {
+            m.file.clone()
+        }
+
+        if !reach_tried.contains(target) {
+            let _ = reach_tried.insert(target.clone())
+            if query_target_reachability(work0, store0, target) is .Some(r) {
+                reach_cache.insert(target.clone(), r)
+            }
+        }
+
+        let reach_opt = reach_cache.lookup(target)
+        let (final_target, test_count, cones_fp) = match reach_opt {
+            .Some(r) => (target.clone(), r.test_count, r.cones_fingerprint)
+            .None => {
+                // Fall back to file target if symbol query failed
+                if target != m.file {
+                    if !reach_tried.contains(m.file) {
+                        let _ = reach_tried.insert(m.file.clone())
+                        if query_target_reachability(work0, store0, m.file) is .Some(fr) {
+                            reach_cache.insert(m.file.clone(), fr)
+                        }
+                    }
+                    match reach_cache.lookup(m.file) {
+                        .Some(fr) => (m.file.clone(), fr.test_count, fr.cones_fingerprint)
+                        .None => (m.file.clone(), 1u64, "")
+                    }
+                } else {
+                    (m.file.clone(), 1u64, "")
+                }
+            }
+        }
+
+        if cfg.skip_uncovered && test_count == 0 {
+            let r = MutantResult {
+                mutant: m.clone()
+                outcome: .Uncovered
+                elapsed_ms: 0
+                killed_by: ""
+                detail: "no reachable tests for $final_target"
+            }
+            let _ = std.mem.replace(mut slot_results[idx], .Some(r))
+            idx += 1
+            continue
+        }
+
+        let ckey = mutant_cache_key(m, orig_src, cones_fp, cfg.engine)
+        if cfg.use_cache && !cones_fp.is_empty() {
+            if verdict_cache.lookup(ckey) is .Some(cv) {
+                cache_hits += 1
+                let r = MutantResult {
+                    mutant: m.clone()
+                    outcome: cv.outcome
+                    elapsed_ms: 0
+                    killed_by: cv.killed_by.clone()
+                    detail: cv.detail.clone()
+                    from_cache: true
+                }
+                let _ = std.mem.replace(mut slot_results[idx], .Some(r))
+                idx += 1
+                continue
+            }
+        }
+
+        work_queue.push(PlannedWork {
+            index: idx
+            mutant: m.clone()
+            test_target: final_target
+            cache_key: ckey
+            orig_src
+        })
+        idx += 1
+    }
+
+    let to_run = work_queue.len()
+    let workers = if to_run <= 1 { 1 }
+        else if jobs_cap > to_run { to_run }
+        else { jobs_cap }
+
+    if show_progress && cache_hits > 0 {
+        std.sys.Stdio.eprintln("lancet: $cache_hits cached verdict(s) reused; running $to_run mutant(s) on $workers worker(s)")
+    }
+
+    let worker_results: Vec<WorkerItemResult> = []
+    if to_run > 0 {
+        if workers == 1 {
+            let done_cnt: u64 = 0
+            let k_cnt: u64 = 0
+            let s_cnt: u64 = 0
+            let u_cnt: u64 = 0
+            for item in work_queue {
+                let res = execute_single_mutant(
+                    work0,
+                    store0,
+                    item.mutant,
+                    item.orig_src,
+                    item.test_target,
+                    cfg.timeout_sec,
+                    cfg.engine,
+                )?
+                done_cnt += 1
+                match res.outcome {
+                    .Killed => k_cnt += 1
+                    .Timeout => k_cnt += 1
+                    .Survived => s_cnt += 1
+                    .CompileError => u_cnt += 1
+                    .Uncovered => ()
+                }
+                if show_progress {
+                    emit_progress(done_cnt, to_run, k_cnt, s_cnt, u_cnt, item.mutant, item.test_target)
+                }
+                worker_results.push(WorkerItemResult {
+                    index: item.index
+                    cache_key: item.cache_key.clone()
+                    result: res
+                })
+            }
+        } else {
+            // Prepare isolated shadow workspaces for workers 1..(workers-1)
+            let work_dirs: Vec<str> = [work0.clone()]
+            let store_dirs: Vec<str> = [store0.clone()]
+            for wid in 1..workers {
+                let wdir = tmp.join("work-$wid")?
+                let sdir = tmp.join("store-$wid")?
+                copy_dir_tree(work0, wdir, false)?
+                copy_dir_tree(store0, sdir, false)?
+                work_dirs.push(wdir)
+                store_dirs.push(sdir)
+            }
+
+            // Dynamic lock-free work stealing across workers via Atomic cursor
+            let cursor = std.sync.Atomic.new(0u64)
+            let done_a = std.sync.Atomic.new(0u64)
+            let killed_a = std.sync.Atomic.new(0u64)
+            let surv_a = std.sync.Atomic.new(0u64)
+            let unv_a = std.sync.Atomic.new(0u64)
+            let timeout_sec = cfg.timeout_sec
+            let engine = cfg.engine.clone()
+
+            let batches = std.tasks.for_n_bounded(workers, workers) { wid =>
+                let my_work = work_dirs[wid].clone()
+                let my_store = store_dirs[wid].clone()
+                let local_out: Vec<WorkerItemResult> = []
+                while true {
+                    let wi = cursor.fetch_add(1, std.sync.Ordering.SeqCst)
+                    if wi >= work_queue.len() { break }
+                    let item = work_queue[wi]
+                    let res = try {
+                        execute_single_mutant(
+                            my_work,
+                            my_store,
+                            item.mutant,
+                            item.orig_src,
+                            item.test_target,
+                            timeout_sec,
+                            engine,
+                        )?
+                    } catch {
+                        std.sys.IoError { path, kind } => MutantResult {
+                            mutant: item.mutant.clone()
+                            outcome: .CompileError
+                            elapsed_ms: 0
+                            killed_by: ""
+                            detail: "worker io error on $path: $kind"
+                        }
+                    }
+                    let d = done_a.fetch_add(1, std.sync.Ordering.SeqCst) + 1
+                    match res.outcome {
+                        .Killed => { let _ = killed_a.fetch_add(1, std.sync.Ordering.SeqCst) }
+                        .Timeout => { let _ = killed_a.fetch_add(1, std.sync.Ordering.SeqCst) }
+                        .Survived => { let _ = surv_a.fetch_add(1, std.sync.Ordering.SeqCst) }
+                        .CompileError => { let _ = unv_a.fetch_add(1, std.sync.Ordering.SeqCst) }
+                        .Uncovered => ()
+                    }
+                    if show_progress {
+                        emit_progress(
+                            d,
+                            to_run,
+                            killed_a.load(std.sync.Ordering.Relaxed),
+                            surv_a.load(std.sync.Ordering.Relaxed),
+                            unv_a.load(std.sync.Ordering.Relaxed),
+                            item.mutant,
+                            item.test_target,
+                        )
+                    }
+                    local_out.push(WorkerItemResult {
+                        index: item.index
+                        cache_key: item.cache_key.clone()
+                        result: res
+                    })
+                }
+                local_out
+            }
+
+            for batch in move batches {
+                for wr in move batch {
+                    worker_results.push(move wr)
                 }
             }
         }
     }
 
+    // Merge worker results back into deterministic order and update persistent cache
+    for wr in move worker_results {
+        if cfg.use_cache && !wr.cache_key.is_empty() {
+            verdict_cache.insert(
+                wr.cache_key,
+                CachedVerdict {
+                    outcome: wr.result.outcome
+                    killed_by: wr.result.killed_by.clone()
+                    detail: wr.result.detail.clone()
+                    elapsed_ms: wr.result.elapsed_ms
+                },
+            )
+        }
+        let _ = std.mem.replace(mut slot_results[wr.index], .Some(wr.result))
+    }
+
+    if cfg.use_cache {
+        save_verdict_cache(abs_root, verdict_cache)
+    }
+
+    // Tally final counts in deterministic order
     let results: Vec<MutantResult> = []
     let killed: u64 = 0
     let survived: u64 = 0
     let unviable: u64 = 0
     let timed_out: u64 = 0
     let uncovered: u64 = 0
-    let idx: u64 = 0
 
-    for m in mutants {
-        idx += 1
-        let file_tests = file_test_counts.lookup(m.file) ?? 1
-        if cfg.skip_uncovered && file_tests == 0 {
-            uncovered += 1
-            results.push(MutantResult {
-                mutant: m.clone()
-                outcome: .Uncovered
-                elapsed_ms: 0
-                killed_by: ""
-                detail: "no reachable tests for ${m.file}"
-            })
-            continue
-        }
-
-        let orig_src = sources.lookup(m.file) ?? ""
-        let res = execute_mutant(
-            work_dir,
-            store_dir,
-            m,
-            orig_src,
-            cfg.timeout_sec,
-            cfg.engine,
-        )?
-
-        match res.outcome {
-            .Killed => killed += 1
-            .Survived => survived += 1
-            .CompileError => unviable += 1
-            .Timeout => timed_out += 1
-            .Uncovered => uncovered += 1
-        }
-        results.push(res)
-
-        if show_progress {
-            emit_progress(idx, total_planned, killed + timed_out, survived, unviable, m)
+    for slot in move slot_results {
+        if slot is .Some(r) {
+            match r.outcome {
+                .Killed => killed += 1
+                .Survived => survived += 1
+                .CompileError => unviable += 1
+                .Timeout => timed_out += 1
+                .Uncovered => uncovered += 1
+            }
+            results.push(move r)
         }
     }
 
@@ -383,6 +649,8 @@ pub fn run_mutations(
         unviable
         timed_out
         uncovered
+        cache_hits
+        jobs_used: workers
         elapsed_ms
         baseline_ms
         results

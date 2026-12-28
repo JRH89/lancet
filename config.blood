@@ -1,0 +1,142 @@
+namespace lancet
+
+/// Project-level defaults loaded from `lancet.json`.
+pub struct ProjectConfig {
+    pub exclude_files: Vec<str> = []
+    pub exclude_fns: Vec<str> = []
+    pub kinds: Vec<MutationKind> = []
+    pub timeout_sec: Option<u64> = .None
+    pub jobs: Option<u64> = .None
+    pub min_score: Option<u64> = .None
+    pub max_per_fn: Option<u64> = .None
+    pub use_cache: Option<bool> = .None
+    pub symbol_targeting: Option<bool> = .None
+    pub fail_on_survivor: Option<bool> = .None
+}
+
+priv fn read_str_array(cur: std.json.Cursor, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let arr_res = try cur.opt_field(key)
+    let .Ok(.Some(arr)) = arr_res else { return out }
+    let iter = arr
+    while true {
+        let next_res = try iter.next_elem()
+        let .Ok(opt_elem) = next_res else { break }
+        let .Some(elem) = opt_elem else { break }
+        let s_res = try elem.as_str()
+        if s_res is .Ok(sv) && !sv.is_empty() {
+            out.push(sv)
+        }
+    }
+    out
+}
+
+/// Parses a `lancet.json` document into a `ProjectConfig`.
+pub fn parse_project_config(json_text: str) -> ProjectConfig fails { LancetError } {
+    let raw = std.bytes.of_str(json_text)
+    let cur = std.json.Cursor.new(raw.view_of())
+
+    // Validate top-level JSON object by probing a benign optional field
+    let probe = try cur.opt_u64("timeout_sec")
+    let timeout_sec = match probe {
+        .Ok(v) => v
+        .Err(_) => fail LancetError { message: "malformed lancet.json configuration" }
+    }
+
+    let exclude_files = read_str_array(cur, "exclude_files")
+    let exclude_fns = read_str_array(cur, "exclude_fns")
+    let raw_kinds = read_str_array(cur, "kinds")
+    let kinds: Vec<MutationKind> = []
+    for kstr in raw_kinds {
+        match parse_mutation_kind(kstr) {
+            .Some(k) => kinds.push(k)
+            .None => fail LancetError { message: "unknown mutation kind '$kstr' in lancet.json" }
+        }
+    }
+
+    let jobs = (try cur.opt_u64("jobs")).ok() ?? .None
+    let min_score = (try cur.opt_u64("min_score")).ok() ?? .None
+    let max_per_fn = (try cur.opt_u64("max_per_fn")).ok() ?? .None
+    let use_cache = (try cur.opt_bool("cache")).ok() ?? .None
+    let symbol_targeting = (try cur.opt_bool("symbol_targeting")).ok() ?? .None
+    let fail_on_survivor = (try cur.opt_bool("fail_on_survivor")).ok() ?? .None
+
+    ProjectConfig {
+        exclude_files
+        exclude_fns
+        kinds
+        timeout_sec
+        jobs
+        min_score
+        max_per_fn
+        use_cache
+        symbol_targeting
+        fail_on_survivor
+    }
+}
+
+/// Tracks which CLI flags were explicitly provided so `lancet.json` doesn't clobber them.
+@derive(Copy)
+pub struct CliOverrides {
+    pub timeout_set: bool = false
+    pub jobs_set: bool = false
+    pub min_score_set: bool = false
+    pub max_per_fn_set: bool = false
+    pub cache_set: bool = false
+    pub symbol_set: bool = false
+}
+
+/// Loads `lancet.json` (or explicit `cfg.config_path`) if it exists and merges defaults into `cfg`.
+/// Explicit CLI overrides take precedence when set.
+pub fn load_and_merge_config(
+    cfg: RunConfig,
+    overrides: CliOverrides,
+) -> RunConfig needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, LancetError } {
+    let explicit = !cfg.config_path.is_empty()
+    let path = if explicit {
+        cfg.config_path.clone()
+    } else {
+        std.path.join(cfg.root, "lancet.json")
+    }
+    let exists = std.sys.Fs.exists(path) ?? false
+    if !exists {
+        if explicit {
+            fail LancetError { message: "config file not found: '$path'" }
+        }
+        return cfg.clone()
+    }
+
+    let text = std.sys.Fs.read_text(path)?
+    let pcfg = parse_project_config(text)?
+
+    let merged_exclude_files = cfg.exclude_files.clone()
+    for ef in pcfg.exclude_files {
+        merged_exclude_files.push(ef.clone())
+    }
+    let merged_exclude_fns = cfg.exclude_fns.clone()
+    for efn in pcfg.exclude_fns {
+        merged_exclude_fns.push(efn.clone())
+    }
+    let merged_kinds = if cfg.kinds.len() > 0 { cfg.kinds.clone() } else { pcfg.kinds }
+    let timeout_sec = if !overrides.timeout_set && pcfg.timeout_sec is .Some(t) { t } else { cfg.timeout_sec }
+    let jobs = if !overrides.jobs_set && pcfg.jobs is .Some(j) && j > 0 { j } else { cfg.jobs }
+    let min_score = if !overrides.min_score_set && pcfg.min_score is .Some(ms) { ms } else { cfg.min_score }
+    let max_per_fn = if !overrides.max_per_fn_set && pcfg.max_per_fn is .Some(mp) { mp } else { cfg.max_per_fn }
+    let use_cache = if !overrides.cache_set && pcfg.use_cache is .Some(uc) { uc } else { cfg.use_cache }
+    let symbol_targeting = if !overrides.symbol_set && pcfg.symbol_targeting is .Some(st) { st } else { cfg.symbol_targeting }
+    let fail_on_survivor = cfg.fail_on_survivor || (pcfg.fail_on_survivor ?? false)
+
+    RunConfig {
+        exclude_files: merged_exclude_files
+        exclude_fns: merged_exclude_fns
+        kinds: merged_kinds
+        timeout_sec
+        jobs
+        min_score
+        max_per_fn
+        use_cache
+        symbol_targeting
+        fail_on_survivor
+        ..cfg.clone()
+    }
+}

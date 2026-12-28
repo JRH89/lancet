@@ -48,6 +48,8 @@ priv fn push_mutant_json(mut out: std.bytes.Bytes, m: Mutant) {
     std.json.push_str(mut out, m.file)
     out.push_str(",\"fn\":")
     std.json.push_str(mut out, m.fn_name)
+    out.push_str(",\"qualified_fn\":")
+    std.json.push_str(mut out, m.qualified_fn)
     out.push_str(",\"line\":")
     out.push_u64(m.line)
     out.push_str(",\"col\":")
@@ -77,6 +79,10 @@ priv fn push_result_json(mut out: std.bytes.Bytes, r: MutantResult) {
     std.json.push_str(mut out, r.mutant.file)
     out.push_str(",\"fn\":")
     std.json.push_str(mut out, r.mutant.fn_name)
+    out.push_str(",\"qualified_fn\":")
+    std.json.push_str(mut out, r.mutant.qualified_fn)
+    out.push_str(",\"from_cache\":")
+    out.push_str(if r.from_cache { "true" } else { "false" })
     out.push_str(",\"line\":")
     out.push_u64(r.mutant.line)
     out.push_str(",\"col\":")
@@ -203,7 +209,7 @@ pub fn format_run_text(s: RunSummary, cfg: RunConfig) -> str {
     out.push_str("${red}Survived:${reset} ${s.survived}  ")
     out.push_str("${dim}Unviable:${reset} ${s.unviable}  ")
     out.push_str("${dim}Uncovered:${reset} ${s.uncovered}\n")
-    out.push_str("  ${dim}Time: ${s.elapsed_ms}ms total (baseline ${s.baseline_ms}ms)${reset}\n")
+    out.push_str("  ${dim}Time: ${s.elapsed_ms}ms total (baseline ${s.baseline_ms}ms, jobs=${s.jobs_used}, cached=${s.cache_hits})${reset}\n")
 
     // Per-file breakdown
     let (file_order, file_stats) = collect_file_stats(s.results.view_of())
@@ -272,6 +278,10 @@ pub fn format_run_json(s: RunSummary) -> str {
     out.push_u64(s.unviable)
     out.push_str(",\"uncovered\":")
     out.push_u64(s.uncovered)
+    out.push_str(",\"cache_hits\":")
+    out.push_u64(s.cache_hits)
+    out.push_str(",\"jobs_used\":")
+    out.push_u64(s.jobs_used)
     out.push_str(",\"baseline_ms\":")
     out.push_u64(s.baseline_ms)
     out.push_str(",\"elapsed_ms\":")
@@ -310,6 +320,8 @@ pub fn format_run_markdown(s: RunSummary) -> str {
     out.push_str("| Survived | ${s.survived} |\n")
     out.push_str("| Unviable | ${s.unviable} |\n")
     out.push_str("| Uncovered | ${s.uncovered} |\n")
+    out.push_str("| Cache Hits | ${s.cache_hits} |\n")
+    out.push_str("| Workers | ${s.jobs_used} |\n")
     out.push_str("| Total Time | ${s.elapsed_ms}ms (baseline ${s.baseline_ms}ms) |\n")
 
     if s.survived > 0 {

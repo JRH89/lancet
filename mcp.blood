@@ -71,7 +71,7 @@ pub fn mcp_tools_list_json() -> str {
     out.push_str("\"path\":{\"type\":\"string\",\"description\":\"Path to the Blood package or workspace root (default: .)\"},")
     out.push_str("\"file\":{\"type\":\"string\",\"description\":\"Optional substring filter for source file paths\"},")
     out.push_str("\"fn_filter\":{\"type\":\"string\",\"description\":\"Optional substring filter for function names\"},")
-    out.push_str("\"kinds\":{\"type\":\"string\",\"description\":\"Optional comma-separated mutation kinds: boundary,negate,range,logic,bool,arith,not\"},")
+    out.push_str("\"kinds\":{\"type\":\"string\",\"description\":\"Optional comma-separated mutation kinds: boundary,negate,range,logic,bool,arith,not,cond,pattern,bitwise\"},")
     out.push_str("\"limit\":{\"type\":\"integer\",\"description\":\"Optional maximum number of mutants to list\"},")
     out.push_str("\"only_diff\":{\"type\":\"boolean\",\"description\":\"Only scan git-modified files\"}")
     out.push_str("},\"required\":[\"path\"]}},")
@@ -79,10 +79,12 @@ pub fn mcp_tools_list_json() -> str {
     out.push_str("\"path\":{\"type\":\"string\",\"description\":\"Path to the Blood package or workspace root\"},")
     out.push_str("\"file\":{\"type\":\"string\",\"description\":\"Optional substring filter for source file paths\"},")
     out.push_str("\"fn_filter\":{\"type\":\"string\",\"description\":\"Optional substring filter for function names\"},")
-    out.push_str("\"kinds\":{\"type\":\"string\",\"description\":\"Optional comma-separated mutation kinds: boundary,negate,range,logic,bool,arith,not\"},")
+    out.push_str("\"kinds\":{\"type\":\"string\",\"description\":\"Optional comma-separated mutation kinds: boundary,negate,range,logic,bool,arith,not,cond,pattern,bitwise\"},")
     out.push_str("\"limit\":{\"type\":\"integer\",\"description\":\"Optional maximum number of mutants to execute\"},")
     out.push_str("\"max_per_fn\":{\"type\":\"integer\",\"description\":\"Optional cap on mutants per function\"},")
     out.push_str("\"timeout_sec\":{\"type\":\"integer\",\"description\":\"Per-mutant test timeout in seconds (default: 15)\"},")
+    out.push_str("\"jobs\":{\"type\":\"integer\",\"description\":\"Parallel shadow workers (default: 1, 0=auto)\"},")
+    out.push_str("\"use_cache\":{\"type\":\"boolean\",\"description\":\"Reuse cone-hash cached verdicts (default: true)\"},")
     out.push_str("\"only_diff\":{\"type\":\"boolean\",\"description\":\"Only mutate git-modified files\"}")
     out.push_str("},\"required\":[\"path\"]}}")
     out.push_str("]}")
@@ -93,7 +95,7 @@ pub fn mcp_tools_list_json() -> str {
 /// Returns `.None` for notifications that expect no reply.
 pub fn handle_mcp_request(
     line: str,
-) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
     let trimmed = line.trim()
     if trimmed.is_empty() { return .None }
 
@@ -163,6 +165,14 @@ pub fn handle_mcp_request(
             .Some(a) => a.bool_or("only_diff", false) ?? false
             .None => false
         }
+        let jobs = match args_opt {
+            .Some(a) => a.u64_or("jobs", 1) ?? 1
+            .None => 1
+        }
+        let use_cache = match args_opt {
+            .Some(a) => a.bool_or("use_cache", true) ?? true
+            .None => true
+        }
 
         let cfg = RunConfig {
             root: path
@@ -172,7 +182,9 @@ pub fn handle_mcp_request(
             limit
             max_per_fn
             timeout_sec
+            jobs
             only_diff
+            use_cache
             format: .Json
             color: false
             quiet_progress: true
@@ -211,7 +223,7 @@ pub fn handle_mcp_request(
 }
 
 /// Runs the newline-delimited JSON-RPC 2.0 MCP server on stdin/stdout.
-pub fn serve_mcp() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+pub fn serve_mcp() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
     let reader = std.io.StdinLineReader.new(std.io.Options {})
     while true {
         let next_opt = try {

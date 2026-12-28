@@ -346,7 +346,8 @@ pub fn tokenize(src: str) -> Vec<Token> {
                 else if b == '/' && b2 == '=' { .Some(.SlashEq) }
                 else if b == '-' && b2 == '>' { .Some(.Arrow) }
                 else if b == '=' && b2 == '>' { .Some(.FatArrow) }
-                else if (b == '<' && b2 == '<') || (b == '>' && b2 == '>') { .Some(.Other) }
+                else if b == '<' && b2 == '<' { .Some(.Shl) }
+                else if b == '>' && b2 == '>' { .Some(.Shr) }
                 else { .None }
             if two_kind is .Some(tk) {
                 tokens.push(Token {
