@@ -40,7 +40,246 @@
     }
 
     * { box-sizing: border-box; margin: 0; padding: 0; }
-    html { scroll-behavior: smooth; background: var(--bg); color: var(--white); font-family: var(--sans); }
+    html {
+      scroll-behavior: smooth;
+      background: var(--bg);
+      color: var(--white);
+      font-family: var(--sans);
+      scrollbar-width: none;
+    }
+    html::-webkit-scrollbar, body::-webkit-scrollbar { display: none; }
+    @media (pointer: fine) {
+      html, body, a, button, input, .card, .mut-tab, .sim-btn, .copy-btn { cursor: none !important; }
+    }
+
+    /* Full-screen FX canvas for blood splashes & droplet trails */
+    #fx-canvas {
+      position: fixed;
+      inset: 0;
+      width: 100vw;
+      height: 100vh;
+      pointer-events: none;
+      z-index: 9998;
+    }
+
+    /* Custom Glossy Blood Drop Cursor */
+    #blood-cursor {
+      position: fixed;
+      top: 0;
+      left: 0;
+      width: 30px;
+      height: 38px;
+      pointer-events: none;
+      z-index: 10000;
+      transform: translate(-50%, -20%);
+      filter: drop-shadow(0 0 10px rgba(225, 29, 72, 0.85));
+      transition: width 0.14s ease, height 0.14s ease, filter 0.14s ease;
+      will-change: transform;
+    }
+    #blood-cursor.hovering {
+      width: 38px;
+      height: 48px;
+      filter: drop-shadow(0 0 18px rgba(251, 113, 133, 1));
+    }
+    #blood-cursor.clicking {
+      width: 24px;
+      height: 30px;
+    }
+    @media (pointer: coarse) {
+      #blood-cursor { display: none; }
+    }
+
+    /* Custom Syringe-Tube Scrollbar */
+    #syringe-nav {
+      position: fixed;
+      right: 14px;
+      top: 50%;
+      transform: translateY(-50%);
+      z-index: 9990;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      user-select: none;
+      padding: 6px;
+    }
+    .syr-plunger-cap {
+      width: 30px;
+      height: 6px;
+      border-radius: 3px;
+      background: linear-gradient(90deg, #52525b, #e4e4e7 45%, #71717a);
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.6);
+      position: relative;
+      z-index: 3;
+      transition: transform 0.08s linear;
+    }
+    .syr-rod {
+      width: 6px;
+      height: 26px;
+      background: linear-gradient(90deg, #3f3f46, #d4d4d8 50%, #52525b);
+      margin-bottom: -2px;
+      position: relative;
+      z-index: 2;
+    }
+    .syr-flange {
+      width: 38px;
+      height: 5px;
+      border-radius: 3px;
+      background: linear-gradient(90deg, rgba(255,255,255,0.18), rgba(255,255,255,0.55), rgba(255,255,255,0.18));
+      border: 1px solid rgba(255,255,255,0.22);
+      z-index: 4;
+    }
+    .syr-barrel {
+      position: relative;
+      width: 24px;
+      height: 250px;
+      border-radius: 4px 4px 6px 6px;
+      background: linear-gradient(90deg,
+        rgba(255, 255, 255, 0.13) 0%,
+        rgba(255, 255, 255, 0.03) 28%,
+        rgba(255, 255, 255, 0.02) 72%,
+        rgba(255, 255, 255, 0.14) 100%);
+      border: 1.5px solid rgba(255, 255, 255, 0.24);
+      box-shadow:
+        inset 0 0 12px rgba(0, 0, 0, 0.7),
+        0 0 24px rgba(225, 29, 72, 0.22);
+      overflow: hidden;
+    }
+    .syr-liquid {
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      height: 12%;
+      background: linear-gradient(180deg, #fb7185 0%, #e11d48 16%, #9f1239 75%, #4c0519 100%);
+      box-shadow: 0 0 18px rgba(225, 29, 72, 0.85);
+      transition: height 0.08s linear;
+    }
+    .syr-liquid::before {
+      content: "";
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 4px;
+      background: radial-gradient(ellipse at 50% 0%, rgba(255, 228, 230, 0.85), rgba(251, 113, 133, 0.2) 70%);
+    }
+    .syr-stopper {
+      position: absolute;
+      left: 1px;
+      right: 1px;
+      height: 7px;
+      border-radius: 2px;
+      background: linear-gradient(180deg, #27272a, #09090b 50%, #3f3f46);
+      border-top: 1px solid rgba(255,255,255,0.22);
+      border-bottom: 1px solid rgba(225,29,72,0.5);
+      bottom: 12%;
+      z-index: 3;
+      transition: bottom 0.08s linear;
+    }
+    .syr-ticks {
+      position: absolute;
+      inset: 6px 0;
+      pointer-events: none;
+      z-index: 4;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+    .syr-tick {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 3px;
+      padding-right: 2px;
+    }
+    .syr-tick-line {
+      height: 1px;
+      background: rgba(255, 255, 255, 0.55);
+    }
+    .syr-tick.major .syr-tick-line { width: 11px; background: rgba(255, 255, 255, 0.88); height: 1.5px; }
+    .syr-tick.minor .syr-tick-line { width: 6px; background: rgba(255, 255, 255, 0.42); }
+    .syr-tick-lbl {
+      font-family: var(--mono);
+      font-size: 7px;
+      font-weight: 700;
+      color: rgba(255, 255, 255, 0.72);
+      line-height: 1;
+    }
+    .syr-hub {
+      width: 12px;
+      height: 10px;
+      background: linear-gradient(90deg, #52525b, #e4e4e7 45%, #3f3f46);
+      border-radius: 0 0 3px 3px;
+    }
+    .syr-needle {
+      width: 2.5px;
+      height: 30px;
+      background: linear-gradient(180deg, #e4e4e7, #71717a 80%, #fb7185);
+      clip-path: polygon(0 0, 100% 0, 100% 82%, 0 100%);
+    }
+    .syr-drip {
+      width: 7px;
+      height: 9px;
+      margin-top: -1px;
+      background: radial-gradient(circle at 35% 35%, #fda4af, #e11d48 60%, #881337);
+      border-radius: 50% 50% 50% 50% / 65% 65% 35% 35%;
+      box-shadow: 0 0 10px rgba(225, 29, 72, 0.9);
+      animation: syr-drip-pulse 2.2s ease-in-out infinite;
+    }
+    @keyframes syr-drip-pulse {
+      0%, 100% { transform: scale(0.85) translateY(0); opacity: 0.85; }
+      50% { transform: scale(1.15) translateY(2px); opacity: 1; }
+    }
+    .syr-pct {
+      margin-top: 8px;
+      font-family: var(--mono);
+      font-size: 10px;
+      font-weight: 800;
+      color: var(--rose);
+      text-shadow: 0 0 8px rgba(225, 29, 72, 0.7);
+    }
+    @media (max-width: 760px) {
+      #syringe-nav { display: none; }
+    }
+
+    /* Blood Puddle Hover Effects on Cards, Buttons, Tabs */
+    .puddle-target {
+      position: relative;
+      overflow: hidden;
+      isolation: isolate;
+    }
+    .puddle-target::after {
+      content: "";
+      position: absolute;
+      left: var(--mx, 50%);
+      top: var(--my, 50%);
+      width: 0;
+      height: 0;
+      border-radius: 47% 53% 62% 38% / 44% 56% 44% 56%;
+      background: radial-gradient(circle at 42% 38%,
+        rgba(251, 113, 133, 0.34) 0%,
+        rgba(225, 29, 72, 0.28) 38%,
+        rgba(136, 19, 55, 0.22) 70%,
+        transparent 100%);
+      transform: translate(-50%, -50%);
+      opacity: 0;
+      pointer-events: none;
+      z-index: -1;
+      transition: width 0.45s cubic-bezier(0.22, 1, 0.36, 1),
+                  height 0.45s cubic-bezier(0.22, 1, 0.36, 1),
+                  opacity 0.32s ease;
+    }
+    .puddle-target:hover::after {
+      width: 420px;
+      height: 360px;
+      opacity: 1;
+    }
+    .btn.puddle-target:hover::after,
+    .sim-btn.puddle-target:hover::after,
+    .mut-tab.puddle-target:hover::after {
+      width: 240px;
+      height: 180px;
+    }
     body {
       min-height: 100vh;
       overflow-x: hidden;
@@ -496,6 +735,42 @@
   </style>
 </head>
 <body>
+  <canvas id="fx-canvas"></canvas>
+
+  <!-- Custom Blood-Drop Cursor -->
+  <div id="blood-cursor" aria-hidden="true">
+    <svg viewBox="0 0 32 42" width="100%" height="100%">
+      <defs>
+        <radialGradient id="dropGrad" cx="35%" cy="32%" r="68%">
+          <stop offset="0%" stop-color="#fda4af"/>
+          <stop offset="28%" stop-color="#e11d48"/>
+          <stop offset="72%" stop-color="#9f1239"/>
+          <stop offset="100%" stop-color="#4c0519"/>
+        </radialGradient>
+      </defs>
+      <path d="M16 2 C16 2 3 19 3 28 C3 35.2 8.8 40 16 40 C23.2 40 29 35.2 29 28 C29 19 16 2 16 2 Z"
+            fill="url(#dropGrad)" stroke="#fb7185" stroke-width="1"/>
+      <ellipse cx="11.5" cy="24.5" rx="3" ry="5.5" transform="rotate(-18 11.5 24.5)" fill="rgba(255,241,242,0.55)"/>
+      <circle cx="10.2" cy="18.2" r="1.4" fill="rgba(255,255,255,0.8)"/>
+    </svg>
+  </div>
+
+  <!-- Custom Syringe-Tube Scrollbar -->
+  <div id="syringe-nav" title="Drag or click syringe to scroll">
+    <div class="syr-plunger-cap" id="syr-cap"></div>
+    <div class="syr-rod" id="syr-rod"></div>
+    <div class="syr-flange"></div>
+    <div class="syr-barrel" id="syr-barrel">
+      <div class="syr-liquid" id="syr-liquid"></div>
+      <div class="syr-stopper" id="syr-stopper"></div>
+      <div class="syr-ticks" id="syr-ticks"></div>
+    </div>
+    <div class="syr-hub"></div>
+    <div class="syr-needle"></div>
+    <div class="syr-drip" id="syr-drip"></div>
+    <div class="syr-pct" id="syr-pct">0.0 mL</div>
+  </div>
+
   <nav>
     <div class="nav-inner">
       <a class="brand" href="#">
@@ -860,6 +1135,203 @@ blood build -o lancet
           setTimeout(() => btn.textContent = orig, 1500);
         } catch {}
       };
+    });
+
+    // ==================== BLOOD PUDDLE HOVER TRACKING ====================
+    function attachPuddles() {
+      document.querySelectorAll('.card, .btn, .sim-btn, .mut-tab, .nav-cta, .copy-btn').forEach(el => {
+        el.classList.add('puddle-target');
+        el.addEventListener('mousemove', e => {
+          const r = el.getBoundingClientRect();
+          el.style.setProperty('--mx', `${e.clientX - r.left}px`);
+          el.style.setProperty('--my', `${e.clientY - r.top}px`);
+        });
+      });
+    }
+    attachPuddles();
+
+    // ==================== CUSTOM BLOOD-DROP CURSOR + FX CANVAS ====================
+    const fxCanvas = document.getElementById('fx-canvas');
+    const fx = fxCanvas.getContext('2d');
+    const cursorEl = document.getElementById('blood-cursor');
+
+    function resizeFx() {
+      fxCanvas.width = window.innerWidth;
+      fxCanvas.height = window.innerHeight;
+    }
+    resizeFx();
+    window.addEventListener('resize', resizeFx);
+
+    let mx = window.innerWidth / 2, my = window.innerHeight / 2;
+    let cx = mx, cy = my;
+    let lastTrail = 0;
+
+    // Physics droplets & click splatters
+    const drops = [];
+    const rings = [];
+
+    function spawnBloodSplash(x, y, count = 20) {
+      rings.push({ x, y, r: 6, maxR: 54, alpha: 0.85 });
+      for (let i = 0; i < count; i++) {
+        const angle = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.45;
+        const speed = 2.4 + Math.random() * 8.5;
+        drops.push({
+          x,
+          y,
+          vx: Math.cos(angle) * speed,
+          vy: Math.sin(angle) * speed - 2.2,
+          r: 2.0 + Math.random() * 4.8,
+          gravity: 0.28 + Math.random() * 0.18,
+          drag: 0.96,
+          alpha: 0.95,
+          fade: 0.016 + Math.random() * 0.014,
+          bright: Math.random() < 0.35,
+        });
+      }
+    }
+
+    function spawnTrailDrop(x, y) {
+      drops.push({
+        x: x + (Math.random() - 0.5) * 6,
+        y: y + 10 + (Math.random() - 0.5) * 4,
+        vx: (Math.random() - 0.5) * 0.6,
+        vy: 0.6 + Math.random() * 1.1,
+        r: 1.4 + Math.random() * 2.2,
+        gravity: 0.07,
+        drag: 0.98,
+        alpha: 0.7,
+        fade: 0.028,
+        bright: false,
+      });
+    }
+
+    window.addEventListener('mousemove', e => {
+      mx = e.clientX;
+      my = e.clientY;
+      const now = performance.now();
+      if (now - lastTrail > 45) {
+        spawnTrailDrop(mx, my);
+        lastTrail = now;
+      }
+      const hovering = e.target.closest('a, button, .card, .mut-tab, .sim-btn, #syringe-nav');
+      cursorEl.classList.toggle('hovering', Boolean(hovering));
+    });
+
+    window.addEventListener('mousedown', e => {
+      cursorEl.classList.add('clicking');
+      spawnBloodSplash(e.clientX, e.clientY, 22);
+    });
+    window.addEventListener('mouseup', () => {
+      cursorEl.classList.remove('clicking');
+    });
+
+    function animateFx() {
+      // Smooth cursor follow with subtle velocity tilt
+      const dx = mx - cx;
+      const dy = my - cy;
+      cx += dx * 0.36;
+      cy += dy * 0.36;
+      const tilt = Math.max(-28, Math.min(28, dx * 1.15));
+      cursorEl.style.transform = `translate3d(${cx}px, ${cy}px, 0) translate(-50%, -18%) rotate(${tilt.toFixed(1)}deg)`;
+
+      fx.clearRect(0, 0, fxCanvas.width, fxCanvas.height);
+
+      // Expanding crimson shockwave rings
+      for (let i = rings.length - 1; i >= 0; i--) {
+        const rg = rings[i];
+        rg.r += (rg.maxR - rg.r) * 0.22;
+        rg.alpha -= 0.045;
+        if (rg.alpha <= 0) { rings.splice(i, 1); continue; }
+        fx.beginPath();
+        fx.arc(rg.x, rg.y, rg.r, 0, Math.PI * 2);
+        fx.strokeStyle = `rgba(225, 29, 72, ${rg.alpha.toFixed(3)})`;
+        fx.lineWidth = 2.5;
+        fx.stroke();
+      }
+
+      // Glossy blood splash & trail droplets
+      for (let i = drops.length - 1; i >= 0; i--) {
+        const d = drops[i];
+        d.vx *= d.drag;
+        d.vy = d.vy * d.drag + d.gravity;
+        d.x += d.vx;
+        d.y += d.vy;
+        d.alpha -= d.fade;
+        if (d.alpha <= 0) { drops.splice(i, 1); continue; }
+
+        fx.save();
+        fx.globalAlpha = Math.max(0, d.alpha);
+        fx.fillStyle = d.bright ? '#fb7185' : '#e11d48';
+        fx.shadowColor = 'rgba(225, 29, 72, 0.75)';
+        fx.shadowBlur = 8;
+        fx.beginPath();
+        fx.arc(d.x, d.y, d.r, 0, Math.PI * 2);
+        fx.fill();
+
+        // Tiny wet specular dot
+        if (d.r > 2.6) {
+          fx.fillStyle = 'rgba(255, 241, 242, 0.65)';
+          fx.beginPath();
+          fx.arc(d.x - d.r * 0.3, d.y - d.r * 0.3, d.r * 0.28, 0, Math.PI * 2);
+          fx.fill();
+        }
+        fx.restore();
+      }
+
+      requestAnimationFrame(animateFx);
+    }
+    animateFx();
+
+    // ==================== SYRINGE-TUBE SCROLLBAR ====================
+    const syrTicks = document.getElementById('syr-ticks');
+    for (let i = 10; i >= 0; i--) {
+      const row = document.createElement('div');
+      const isMajor = i % 2 === 0;
+      row.className = 'syr-tick ' + (isMajor ? 'major' : 'minor');
+      row.innerHTML = (isMajor ? `<span class="syr-tick-lbl">${i}</span>` : '') + '<span class="syr-tick-line"></span>';
+      syrTicks.appendChild(row);
+    }
+
+    const syrBarrel = document.getElementById('syr-barrel');
+    const syrLiquid = document.getElementById('syr-liquid');
+    const syrStopper = document.getElementById('syr-stopper');
+    const syrCap = document.getElementById('syr-cap');
+    const syrPct = document.getElementById('syr-pct');
+
+    function updateSyringe() {
+      const maxScroll = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
+      const frac = Math.max(0, Math.min(1, window.scrollY / maxScroll));
+      // Fill climbs from 8% to 96% as you scroll through the page
+      const fillPct = 8 + frac * 88;
+      syrLiquid.style.height = `${fillPct.toFixed(1)}%`;
+      syrStopper.style.bottom = `${fillPct.toFixed(1)}%`;
+      // Plunger rod subtly plunges as you scroll
+      const plungeY = frac * 14;
+      syrCap.style.transform = `translateY(${plungeY.toFixed(1)}px)`;
+      syrPct.textContent = `${(frac * 10).toFixed(1)} mL`;
+    }
+    window.addEventListener('scroll', updateSyringe, { passive: true });
+    updateSyringe();
+
+    // Click & drag on the syringe barrel to scrub scroll position
+    let draggingSyringe = false;
+    function scrubSyringe(clientY) {
+      const rect = syrBarrel.getBoundingClientRect();
+      // Bottom = 0%, Top = 100% (or Top = 0%, Bottom = 100% like a natural scrollbar)
+      const frac = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
+      const maxScroll = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
+      window.scrollTo({ top: frac * maxScroll, behavior: 'auto' });
+    }
+    syrBarrel.addEventListener('mousedown', e => {
+      draggingSyringe = true;
+      scrubSyringe(e.clientY);
+      e.preventDefault();
+    });
+    window.addEventListener('mousemove', e => {
+      if (draggingSyringe) scrubSyringe(e.clientY);
+    });
+    window.addEventListener('mouseup', () => {
+      draggingSyringe = false;
     });
   </script>
 </body>
