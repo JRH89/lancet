@@ -1,0 +1,866 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>lancet — Blazing-Fast Incremental Mutation Testing for Blood</title>
+  <meta name="description" content="Incremental mutation testing, interactive TUI explorer, and MCP server for the Blood programming language. Written in pure, dependency-free Blood." />
+  <meta property="og:title" content="lancet — Incremental Mutation Testing for Blood" />
+  <meta property="og:description" content="Symbol-level targeting, parallel shadow workers, 22.7× cone-hash cache, interactive TUI, and MCP server — 1.3 MB pure Blood binary." />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://jrh89.github.io/lancet/" />
+  <meta property="og:image" content="https://jrh89.github.io/lancet/assets/social-preview.png" />
+  <meta property="og:image:width" content="1280" />
+  <meta property="og:image:height" content="640" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:image" content="https://jrh89.github.io/lancet/assets/social-preview.png" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='-60 -75 120 150'%3E%3Cpath d='M0 -68 L-42 12 Q-42 56 -4 66 L-4 -18 Z' fill='%23ffffff'/%3E%3Cpath d='M4 -56 L44 16 Q44 60 4 68 Z' fill='%23e11d48'/%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg: #070709;
+      --bg-elev: #0e0e13;
+      --card: rgba(16, 16, 22, 0.84);
+      --border: rgba(255, 255, 255, 0.08);
+      --border-hi: rgba(225, 29, 72, 0.45);
+      --crimson: #e11d48;
+      --rose: #fb7185;
+      --blood: #9f1239;
+      --emerald: #10b981;
+      --cyan: #22d3ee;
+      --amber: #f59e0b;
+      --white: #fafafa;
+      --zinc300: #d4d4d8;
+      --zinc400: #a1a1aa;
+      --zinc500: #71717a;
+      --sans: 'Inter', system-ui, -apple-system, sans-serif;
+      --mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { scroll-behavior: smooth; background: var(--bg); color: var(--white); font-family: var(--sans); }
+    body {
+      min-height: 100vh;
+      overflow-x: hidden;
+      background:
+        radial-gradient(ellipse 80% 50% at 50% -10%, rgba(225, 29, 72, 0.22), transparent 60%),
+        radial-gradient(ellipse 45% 35% at 85% 35%, rgba(225, 29, 72, 0.10), transparent 65%),
+        radial-gradient(ellipse 40% 30% at 12% 70%, rgba(16, 185, 129, 0.07), transparent 65%),
+        var(--bg);
+      line-height: 1.6;
+    }
+
+    /* Blueprint grid overlay */
+    body::before {
+      content: "";
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: 0;
+      background-image:
+        linear-gradient(to right, rgba(255, 255, 255, 0.025) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(255, 255, 255, 0.025) 1px, transparent 1px);
+      background-size: 56px 56px;
+      mask-image: radial-gradient(circle at 50% 30%, black 35%, transparent 90%);
+    }
+
+    .wrap { position: relative; z-index: 1; max-width: 1180px; margin: 0 auto; padding: 0 24px; }
+
+    /* Nav */
+    nav {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      background: rgba(7, 7, 9, 0.72);
+      border-bottom: 1px solid var(--border);
+    }
+    .nav-inner {
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 14px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 20px;
+    }
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 12px;
+      text-decoration: none;
+      color: var(--white);
+      font-weight: 900;
+      font-size: 22px;
+      letter-spacing: -0.8px;
+    }
+    .brand-icon {
+      width: 34px;
+      height: 34px;
+      border-radius: 9px;
+      background: linear-gradient(145deg, rgba(225, 29, 72, 0.25), rgba(20, 20, 26, 0.95));
+      border: 1px solid rgba(225, 29, 72, 0.5);
+      display: grid;
+      place-items: center;
+      box-shadow: 0 0 20px rgba(225, 29, 72, 0.35);
+    }
+    .nav-links { display: flex; align-items: center; gap: 26px; }
+    .nav-links a {
+      color: var(--zinc400);
+      text-decoration: none;
+      font-size: 14px;
+      font-weight: 500;
+      transition: color 0.18s;
+    }
+    .nav-links a:hover { color: var(--white); }
+    .nav-cta {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-family: var(--mono);
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--white);
+      background: linear-gradient(135deg, var(--crimson), var(--blood));
+      padding: 8px 16px;
+      border-radius: 999px;
+      text-decoration: none;
+      box-shadow: 0 0 24px rgba(225, 29, 72, 0.4);
+      transition: transform 0.16s, box-shadow 0.16s;
+    }
+    .nav-cta:hover { transform: translateY(-1px); box-shadow: 0 0 32px rgba(225, 29, 72, 0.65); }
+
+    /* Hero */
+    .hero {
+      position: relative;
+      padding: 84px 0 64px;
+      text-align: center;
+    }
+    .ecg-bg {
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: 170px;
+      width: 100%;
+      height: 110px;
+      opacity: 0.28;
+      pointer-events: none;
+      overflow: hidden;
+    }
+    .ecg-path {
+      stroke: var(--crimson);
+      stroke-width: 2.2;
+      fill: none;
+      filter: drop-shadow(0 0 10px rgba(225, 29, 72, 0.9));
+      stroke-dasharray: 1600;
+      stroke-dashoffset: 1600;
+      animation: ecg-draw 4.2s linear infinite;
+    }
+    @keyframes ecg-draw {
+      0% { stroke-dashoffset: 1600; opacity: 0.2; }
+      15% { opacity: 1; }
+      85% { opacity: 1; }
+      100% { stroke-dashoffset: 0; opacity: 0.15; }
+    }
+
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      color: var(--rose);
+      background: rgba(225, 29, 72, 0.12);
+      border: 1px solid rgba(225, 29, 72, 0.35);
+      padding: 6px 16px;
+      border-radius: 999px;
+      margin-bottom: 26px;
+    }
+    .pulse-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--crimson);
+      box-shadow: 0 0 12px var(--crimson);
+      animation: pulse 1.8s ease-in-out infinite;
+    }
+    @keyframes pulse {
+      0%, 100% { transform: scale(1); opacity: 1; }
+      50% { transform: scale(1.45); opacity: 0.55; }
+    }
+
+    h1 {
+      font-size: clamp(44px, 7vw, 82px);
+      font-weight: 900;
+      letter-spacing: -0.04em;
+      line-height: 1.02;
+      max-width: 920px;
+      margin: 0 auto 22px;
+    }
+    .grad-crimson {
+      background: linear-gradient(110deg, #ffffff 10%, #fb7185 52%, #e11d48 95%);
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+    }
+    .hero-sub {
+      font-size: clamp(17px, 2.2vw, 21px);
+      color: var(--zinc400);
+      max-width: 700px;
+      margin: 0 auto 36px;
+      font-weight: 400;
+    }
+    .hero-sub strong { color: var(--zinc300); font-weight: 600; }
+
+    .hero-actions {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 14px;
+      margin-bottom: 44px;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      padding: 13px 24px;
+      border-radius: 12px;
+      font-weight: 700;
+      font-size: 15px;
+      text-decoration: none;
+      cursor: pointer;
+      border: 1px solid transparent;
+      transition: all 0.18s;
+      font-family: var(--sans);
+    }
+    .btn-primary {
+      background: linear-gradient(135deg, var(--crimson), #be123c);
+      color: var(--white);
+      box-shadow: 0 8px 30px rgba(225, 29, 72, 0.42);
+    }
+    .btn-primary:hover { transform: translateY(-2px); box-shadow: 0 12px 38px rgba(225, 29, 72, 0.62); }
+    .btn-ghost {
+      background: rgba(255, 255, 255, 0.04);
+      border-color: rgba(255, 255, 255, 0.14);
+      color: var(--white);
+    }
+    .btn-ghost:hover { background: rgba(255, 255, 255, 0.08); border-color: rgba(255, 255, 255, 0.28); }
+
+    /* Interactive Terminal Simulator */
+    .sim-shell {
+      max-width: 960px;
+      margin: 0 auto;
+      text-align: left;
+      background: rgba(12, 12, 16, 0.94);
+      border: 1.5px solid rgba(225, 29, 72, 0.42);
+      border-radius: 18px;
+      overflow: hidden;
+      box-shadow: 0 30px 90px rgba(0, 0, 0, 0.72), 0 0 60px rgba(225, 29, 72, 0.16);
+    }
+    .term-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 18px;
+      background: #15151c;
+      border-bottom: 1px solid var(--border);
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .dots { display: flex; gap: 8px; }
+    .dot { width: 11px; height: 11px; border-radius: 50%; }
+    .term-title { font-family: var(--mono); font-size: 13px; color: var(--zinc400); }
+    .sim-controls { display: flex; gap: 8px; flex-wrap: wrap; }
+    .sim-btn {
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 700;
+      padding: 6px 12px;
+      border-radius: 8px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: rgba(255, 255, 255, 0.05);
+      color: var(--zinc300);
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    .sim-btn:hover { border-color: var(--rose); color: var(--white); }
+    .sim-btn.active { background: rgba(225, 29, 72, 0.22); border-color: var(--crimson); color: var(--rose); }
+    .sim-btn.fix-btn { background: rgba(16, 185, 129, 0.16); border-color: rgba(16, 185, 129, 0.5); color: #6ee7b7; }
+    .sim-btn.fix-btn:hover { background: rgba(16, 185, 129, 0.28); }
+
+    .sim-body { padding: 22px 24px 24px; font-family: var(--mono); font-size: 14px; }
+    .cmd-row { font-size: 15px; font-weight: 700; margin-bottom: 16px; display: flex; align-items: center; gap: 10px; }
+    .cmd-row .p { color: var(--rose); }
+    .workers { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; margin-bottom: 16px; }
+    .worker {
+      position: relative;
+      overflow: hidden;
+      background: #131319;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .worker-fill {
+      position: absolute;
+      inset: 0;
+      width: 0%;
+      background: rgba(16, 185, 129, 0.11);
+      transition: width 0.22s linear, background 0.25s;
+      pointer-events: none;
+    }
+    .worker.surv .worker-fill { background: rgba(225, 29, 72, 0.16); }
+    .worker > span { position: relative; z-index: 1; }
+    .w-id { color: var(--cyan); font-weight: 700; font-size: 12.5px; }
+    .w-sym { color: var(--zinc300); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+    .w-badge { font-size: 12px; font-weight: 800; }
+    .w-badge.kill { color: var(--emerald); }
+    .w-badge.surv { color: var(--rose); }
+
+    .diff-box {
+      background: #121218;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      margin-bottom: 16px;
+    }
+    .diff-head { display: flex; justify-content: space-between; font-size: 12px; color: var(--zinc400); margin-bottom: 8px; }
+    .diff-del { background: rgba(225, 29, 72, 0.18); color: #fda4af; padding: 5px 10px; border-radius: 6px; margin-bottom: 5px; }
+    .diff-add { background: rgba(16, 185, 129, 0.15); color: #6ee7b7; padding: 5px 10px; border-radius: 6px; }
+
+    .score-panel {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 18px;
+      flex-wrap: wrap;
+      background: #14141b;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 12px;
+      padding: 14px 18px;
+    }
+    .score-panel.perfect { border-color: rgba(16, 185, 129, 0.5); background: rgba(16, 185, 129, 0.08); }
+    .score-bar-wrap { flex: 1; min-width: 220px; }
+    .score-top { display: flex; justify-content: space-between; margin-bottom: 7px; font-weight: 800; font-size: 14px; }
+    .track { height: 10px; background: #1f1f29; border-radius: 999px; overflow: hidden; }
+    .bar { height: 100%; width: 0%; background: linear-gradient(90deg, var(--crimson), var(--rose)); transition: width 0.35s ease, background 0.35s ease; }
+    .score-panel.perfect .bar { background: linear-gradient(90deg, #10b981, #34d399); box-shadow: 0 0 14px rgba(16, 185, 129, 0.6); }
+    .score-stats { font-size: 12.5px; color: var(--zinc400); display: flex; gap: 14px; flex-wrap: wrap; }
+
+    /* Sections */
+    section { padding: 84px 0; }
+    .sec-tag {
+      font-family: var(--mono);
+      font-size: 12.5px;
+      font-weight: 700;
+      letter-spacing: 0.1em;
+      color: var(--rose);
+      text-transform: uppercase;
+      margin-bottom: 10px;
+    }
+    h2 {
+      font-size: clamp(30px, 4.2vw, 48px);
+      font-weight: 800;
+      letter-spacing: -0.03em;
+      line-height: 1.1;
+      margin-bottom: 14px;
+    }
+    .sec-lead { color: var(--zinc400); font-size: 18px; max-width: 680px; margin-bottom: 40px; }
+
+    /* Video Theater */
+    .video-frame {
+      position: relative;
+      border-radius: 20px;
+      overflow: hidden;
+      border: 1.5px solid rgba(225, 29, 72, 0.4);
+      box-shadow: 0 30px 90px rgba(0, 0, 0, 0.75), 0 0 70px rgba(225, 29, 72, 0.18);
+      background: #09090b;
+    }
+    .video-frame video { display: block; width: 100%; height: auto; }
+
+    /* Bento Grid */
+    .bento { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; }
+    .card {
+      position: relative;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 28px;
+      transition: border-color 0.2s, transform 0.2s;
+    }
+    .card:hover { border-color: var(--border-hi); transform: translateY(-3px); }
+    .card-accent { width: 44px; height: 4px; border-radius: 99px; margin-bottom: 18px; }
+    .metric { font-family: var(--mono); font-size: 38px; font-weight: 900; letter-spacing: -1px; margin-bottom: 8px; }
+    .card h3 { font-size: 20px; font-weight: 700; margin-bottom: 10px; }
+    .card p { font-size: 14.5px; color: var(--zinc400); }
+    .card code { font-family: var(--mono); font-size: 13px; color: var(--zinc300); background: rgba(255,255,255,0.06); padding: 2px 6px; border-radius: 5px; }
+
+    /* Interactive 10-Mutator Explorer */
+    .mut-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 20px; }
+    .mut-tab {
+      font-family: var(--mono);
+      font-size: 13px;
+      font-weight: 600;
+      padding: 8px 14px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: rgba(255, 255, 255, 0.03);
+      color: var(--zinc400);
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    .mut-tab:hover { color: var(--white); border-color: rgba(255,255,255,0.22); }
+    .mut-tab.active { background: rgba(225, 29, 72, 0.18); border-color: var(--crimson); color: var(--rose); }
+    .mut-stage {
+      background: #0d0d12;
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 24px;
+      font-family: var(--mono);
+    }
+    .mut-meta { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; font-size: 13px; color: var(--zinc400); }
+    .mut-tag { color: var(--rose); font-weight: 700; }
+
+    /* Split TUI + MCP */
+    .split { display: grid; grid-template-columns: repeat(2, 1fr); gap: 24px; }
+    .code-block {
+      position: relative;
+      background: #0c0c11;
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 20px;
+      font-family: var(--mono);
+      font-size: 13.5px;
+      overflow-x: auto;
+      color: var(--zinc300);
+      line-height: 1.65;
+    }
+    .copy-btn {
+      position: absolute;
+      top: 12px;
+      right: 12px;
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 600;
+      padding: 5px 10px;
+      border-radius: 7px;
+      border: 1px solid rgba(255,255,255,0.14);
+      background: rgba(24,24,30,0.9);
+      color: var(--zinc300);
+      cursor: pointer;
+    }
+    .copy-btn:hover { border-color: var(--rose); color: var(--white); }
+
+    .keys-grid { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+    .kbd {
+      font-family: var(--mono);
+      font-size: 12px;
+      background: #181820;
+      border: 1px solid rgba(255,255,255,0.14);
+      padding: 4px 9px;
+      border-radius: 6px;
+      color: var(--zinc300);
+    }
+    .kbd strong { color: var(--rose); }
+
+    /* Footer */
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 44px 0 60px;
+      color: var(--zinc500);
+      font-size: 14px;
+    }
+    .foot-inner {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 18px;
+    }
+    .foot-links { display: flex; gap: 22px; flex-wrap: wrap; }
+    .foot-links a { color: var(--zinc400); text-decoration: none; }
+    .foot-links a:hover { color: var(--rose); }
+
+    @media (max-width: 900px) {
+      .bento, .split, .workers { grid-template-columns: 1fr; }
+      .nav-links { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <nav>
+    <div class="nav-inner">
+      <a class="brand" href="#">
+        <span class="brand-icon">
+          <svg width="20" height="20" viewBox="-60 -75 120 150">
+            <path d="M0 -68 L-42 12 Q-42 56 -4 66 L-4 -18 Z" fill="#fafafa"/>
+            <path d="M4 -56 L44 16 Q44 60 4 68 Z" fill="#e11d48"/>
+          </svg>
+        </span>
+        lancet
+      </a>
+      <div class="nav-links">
+        <a href="#demo">Demo</a>
+        <a href="#features">Superpowers</a>
+        <a href="#mutators">10 Mutators</a>
+        <a href="#tui-mcp">TUI &amp; MCP</a>
+        <a href="#install">Install</a>
+      </div>
+      <a class="nav-cta" href="https://github.com/JRH89/lancet" target="_blank" rel="noopener">
+        GitHub · v1.0.0 ↗
+      </a>
+    </div>
+  </nav>
+
+  <main class="wrap">
+    <!-- HERO -->
+    <header class="hero">
+      <svg class="ecg-bg" viewBox="0 0 1440 110" preserveAspectRatio="none">
+        <path class="ecg-path" d="M0 64 L320 64 L340 64 L354 50 L366 76 L380 12 L394 94 L408 64 L438 64 L458 54 L478 64 L960 64 L980 64 L994 50 L1006 76 L1020 12 L1034 94 L1048 64 L1078 64 L1098 54 L1118 64 L1440 64"/>
+      </svg>
+
+      <div class="eyebrow">
+        <span class="pulse-dot"></span>
+        PURE BLOOD v0.0.25 · 1.3 MB NATIVE BINARY · 0 DEPENDENCIES
+      </div>
+
+      <h1>Your tests pass.<br><span class="grad-crimson">Prove they catch real bugs.</span></h1>
+      <p class="hero-sub">
+        <strong>Lancet</strong> is a blazing-fast incremental mutation tester, interactive TUI explorer, and MCP server built for the <strong>Blood</strong> programming language — exploiting symbol-level reachability and cone-hash caching.
+      </p>
+
+      <div class="hero-actions">
+        <a class="btn btn-primary" href="#install">Install Lancet</a>
+        <a class="btn btn-ghost" href="#demo">▶ Watch Launch Film</a>
+        <a class="btn btn-ghost" href="https://github.com/JRH89/lancet" target="_blank" rel="noopener">Star on GitHub ↗</a>
+      </div>
+
+      <!-- INTERACTIVE SIMULATOR -->
+      <div class="sim-shell" id="simulator">
+        <div class="term-bar">
+          <div class="dots">
+            <span class="dot" style="background:#ef4444"></span>
+            <span class="dot" style="background:#f59e0b"></span>
+            <span class="dot" style="background:#10b981"></span>
+          </div>
+          <span class="term-title">lancet — interactive mutation simulator</span>
+          <div class="sim-controls">
+            <button class="sim-btn active" id="btn-cold">▶ Run Cold (-j 4)</button>
+            <button class="sim-btn" id="btn-warm">⚡ Warm Cone Cache</button>
+            <button class="sim-btn fix-btn" id="btn-fix">✓ Fix Survivor → 100%</button>
+          </div>
+        </div>
+        <div class="sim-body">
+          <div class="cmd-row"><span class="p">$</span><span id="sim-cmd">lancet run . --file types.blood -j 4</span></div>
+
+          <div class="workers">
+            <div class="worker" id="w0"><div class="worker-fill"></div><span class="w-id">worker-0</span><span class="w-sym">lancet.parse_mutation_kind</span><span class="w-badge kill">[KILL]</span></div>
+            <div class="worker" id="w1"><div class="worker-fill"></div><span class="w-id">worker-1</span><span class="w-sym">lancet.RunSummary.score_pct</span><span class="w-badge kill">[KILL]</span></div>
+            <div class="worker surv" id="w2"><div class="worker-fill"></div><span class="w-id">worker-2</span><span class="w-sym">lancet.parse_outcome</span><span class="w-badge surv" id="w2-badge">[SURV]</span></div>
+            <div class="worker" id="w3"><div class="worker-fill"></div><span class="w-id">worker-3</span><span class="w-sym">lancet.RunSummary.score_tenths</span><span class="w-badge kill">[KILL]</span></div>
+          </div>
+
+          <div class="diff-box">
+            <div class="diff-head">
+              <span>#54 · types.blood:167:8 · fn=lancet.parse_outcome · [cond]</span>
+              <span id="sim-diff-status" style="color:var(--rose);font-weight:800;">SURVIVED — missed by tests</span>
+            </div>
+            <div class="diff-del">-     if s == "survived" { return .Some(.Survived) }</div>
+            <div class="diff-add">+     if true { return .Some(.Survived) }</div>
+          </div>
+
+          <div class="score-panel" id="score-panel">
+            <div class="score-bar-wrap">
+              <div class="score-top">
+                <span>Mutation Score</span>
+                <span id="sim-score" style="color:var(--rose)">86.6% (65/75 caught)</span>
+              </div>
+              <div class="track"><div class="bar" id="sim-bar" style="width:86.6%"></div></div>
+            </div>
+            <div class="score-stats" id="sim-stats">
+              <span>Killed: 65</span>
+              <span>Survived: 10</span>
+              <span>Unviable: 0</span>
+              <span>Cached: 0</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <!-- LAUNCH VIDEO -->
+    <section id="demo">
+      <div class="sec-tag">01 / Launch Film</div>
+      <h2>Watch Lancet in action.</h2>
+      <p class="sec-lead">30 seconds of surgical mutations, 4-worker parallel shadow runs, cone-hash caching, and autonomous MCP test hardening.</p>
+      <div class="video-frame">
+        <video controls playsinline preload="metadata" poster="assets/social-preview.png">
+          <source src="assets/lancet-demo.mp4" type="video/mp4" />
+          Your browser does not support HTML5 video. <a href="assets/lancet-demo.mp4">Download lancet-demo.mp4</a>.
+        </video>
+      </div>
+    </section>
+
+    <!-- SUPERPOWERS BENTO -->
+    <section id="features">
+      <div class="sec-tag">02 / Blood-Native Architecture</div>
+      <h2>Mutation testing at inner-loop speed.</h2>
+      <p class="sec-lead">In most languages, mutation testing is a slow nightly chore. Lancet harnesses Blood's compiler metadata to run in seconds.</p>
+
+      <div class="bento">
+        <div class="card">
+          <div class="card-accent" style="background:var(--emerald)"></div>
+          <div class="metric" style="color:var(--emerald)">22.7×</div>
+          <h3>Cone-Hash Cache</h3>
+          <p>Keys verdicts under <code>~/.cache/lancet/</code> by Blood's exact reaching-test dependency <code>cone</code> hashes. Measured <code>117.8s → 5.2s</code> warm re-runs.</p>
+        </div>
+
+        <div class="card">
+          <div class="card-accent" style="background:var(--cyan)"></div>
+          <div class="metric" style="color:var(--cyan)">&lt;pkg.fn&gt;</div>
+          <h3>Symbol-Level Targeting</h3>
+          <p>Resolves qualified Blood symbols via <code>blood map --sig --json</code> and runs <code>blood test --fail-fast &lt;sym&gt;</code>, skipping unrelated tests automatically.</p>
+        </div>
+
+        <div class="card">
+          <div class="card-accent" style="background:var(--crimson)"></div>
+          <div class="metric" style="color:var(--rose)">-j auto</div>
+          <h3>Parallel Shadow Workers</h3>
+          <p>Lock-free <code>std.tasks.PoolTasks</code> + <code>Atomic</code> work stealing across isolated <code>TempDir</code> workspaces. Your real repo is never touched.</p>
+        </div>
+
+        <div class="card">
+          <div class="card-accent" style="background:var(--amber)"></div>
+          <div class="metric" style="color:var(--amber)">--diff-lines</div>
+          <h3>Exact Git Hunk Scope</h3>
+          <p>Parses <code>git diff --no-prefix -U0 HEAD</code> so CI only mutates the exact lines changed in your PR — finishing in seconds on huge repos.</p>
+        </div>
+
+        <div class="card">
+          <div class="card-accent" style="background:var(--emerald)"></div>
+          <div class="metric" style="color:var(--emerald)">0 / 75</div>
+          <h3>Zero Unviable Noise</h3>
+          <p>Blood-aware lexer skips <code>test</code> blocks, <code>&lt;T&gt;</code> generics, unary <code>-</code>, struct rest <code>..</code>, <code>needs</code>/<code>fails</code>, <code>assert</code>, and <code>dbg()</code>.</p>
+        </div>
+
+        <div class="card">
+          <div class="card-accent" style="background:var(--rose)"></div>
+          <div class="metric" style="color:var(--white)">1.3 MB</div>
+          <h3>Pure std Blood</h3>
+          <p>Zero third-party packages. Compiles cleanly offline with <code>blood build -o lancet</code>, zero lint findings, and MIT licensed.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 10 MUTATORS EXPLORER -->
+    <section id="mutators">
+      <div class="sec-tag">03 / Blood-Aware Mutators</div>
+      <h2>10 surgical mutation categories.</h2>
+      <p class="sec-lead">Click any category to preview the exact source transformation Lancet generates — plus inline <code>// lancet:ignore</code> suppression.</p>
+
+      <div class="mut-tabs" id="mut-tabs"></div>
+      <div class="mut-stage">
+        <div class="mut-meta">
+          <span class="mut-tag" id="mut-label">boundary — Relational boundary off-by-one</span>
+          <span id="mut-flag">--kind boundary</span>
+        </div>
+        <div class="diff-del" id="mut-del">- if age >= 18 { return true }</div>
+        <div class="diff-add" id="mut-add">+ if age > 18 { return true }</div>
+      </div>
+    </section>
+
+    <!-- TUI + MCP -->
+    <section id="tui-mcp">
+      <div class="sec-tag">04 / Humans &amp; Coding Agents</div>
+      <h2>Interactive TUI + Built-in MCP Server.</h2>
+      <p class="sec-lead">Explore survivors interactively in your terminal, or plug Lancet straight into Claude Code, Codex, Antigravity, or Cursor.</p>
+
+      <div class="split">
+        <div class="card">
+          <div class="card-accent" style="background:var(--crimson)"></div>
+          <h3>Interactive TUI (<code>lancet ui</code>)</h3>
+          <p style="margin-bottom:16px;">Pure-Blood raw-mode explorer on <code>/dev/tty</code>. Filter survivors, inspect inline diffs, and press <code>r</code> to re-run any single mutant live.</p>
+          <div class="code-block" style="font-size:12.5px;">
+<span style="color:#fff;background:#1d4ed8;padding:1px 6px;">lancet v1.0.0</span> <span style="color:var(--emerald)">Score: 86.6%</span> <span style="color:var(--rose)">Surv: 10</span>
+<span style="color:var(--rose)">&gt; [SURV] #54 types.blood:167 parse_outcome [cond]</span>
+  <span style="color:var(--rose)">[SURV] #57 types.blood:168 parse_outcome [cond]</span>
+  <span style="color:var(--emerald)">[KILL] #22 types.blood:217 score_pct [arith]</span>
+          </div>
+          <div class="keys-grid">
+            <span class="kbd"><strong>j/k</strong> Move</span>
+            <span class="kbd"><strong>s</strong> Survived</span>
+            <span class="kbd"><strong>c</strong> Caught</span>
+            <span class="kbd"><strong>a</strong> All</span>
+            <span class="kbd"><strong>r</strong> Re-run live</span>
+            <span class="kbd"><strong>q</strong> Quit</span>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-accent" style="background:var(--emerald)"></div>
+          <h3>MCP Server (<code>lancet mcp</code>)</h3>
+          <p style="margin-bottom:16px;">Exposes <code>lancet_list</code> and <code>lancet_run</code> over JSON-RPC 2.0 stdio so AI agents automatically hunt surviving mutants until your score hits 100%.</p>
+          <div class="code-block">
+            <button class="copy-btn" data-copy='{"mcpServers":{"lancet":{"command":"lancet","args":["mcp"]}}}'>Copy</button>
+<pre>{
+  "mcpServers": {
+    "lancet": {
+      "command": "/path/to/lancet",
+      "args": ["mcp"]
+    }
+  }
+}</pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- INSTALL -->
+    <section id="install">
+      <div class="sec-tag">05 / Get Started</div>
+      <h2>Build &amp; run in 15 seconds.</h2>
+      <p class="sec-lead">Requires Blood <code>v0.0.25+</code> on your <code>PATH</code>. Zero external dependencies.</p>
+
+      <div class="code-block" style="margin-bottom:20px;">
+        <button class="copy-btn" data-copy="git clone https://github.com/JRH89/lancet.git && cd lancet && blood build -o lancet && ./lancet ui . -j auto">Copy</button>
+<pre><span style="color:var(--zinc500)"># Clone and build the 1.3 MB native binary</span>
+git clone https://github.com/JRH89/lancet.git
+cd lancet
+blood build -o lancet
+
+<span style="color:var(--zinc500)"># Mutate only git-changed lines in CI (fail below 80%)</span>
+./lancet run . --diff-lines -j auto --min-score 80
+
+<span style="color:var(--zinc500)"># Launch the interactive TUI explorer</span>
+./lancet ui . -j auto</pre>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap foot-inner">
+      <div><strong>lancet</strong> v1.0.0 · Written in pure Blood · MIT License</div>
+      <div class="foot-links">
+        <a href="https://github.com/JRH89/lancet" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/JRH89/lancet/releases/tag/v1.0.0" target="_blank" rel="noopener">Releases</a>
+        <a href="https://blood.so/project/jrh89--lancet/" target="_blank" rel="noopener">blood.so</a>
+        <a href="https://github.com/anomalyco/blood" target="_blank" rel="noopener">Blood Lang</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    // Interactive 10-mutator tabs
+    const MUTATORS = [
+      { id: 'boundary', title: 'Relational boundary off-by-one', del: '- if age >= 18 { return true }', add: '+ if age > 18 { return true }' },
+      { id: 'negate', title: 'Equality & relational negation', del: '- if status == 200 { return .Ok(body) }', add: '+ if status != 200 { return .Ok(body) }' },
+      { id: 'range', title: 'Loop range inclusivity', del: '- for i in 0..items.len() { total += items[i] }', add: '+ for i in 0..=items.len() { total += items[i] }' },
+      { id: 'logic', title: 'Boolean conjunction / disjunction', del: '- if is_valid && has_token { allow() }', add: '+ if is_valid || has_token { allow() }' },
+      { id: 'bool', title: 'Boolean literal inversion', del: '- let retry_enabled = true', add: '+ let retry_enabled = false' },
+      { id: 'arith', title: 'Arithmetic & compound assignment', del: '- let score = (caught * 100) / denom', add: '+ let score = (caught / 100) / denom' },
+      { id: 'not', title: 'Unary logical negation removal', del: '- if !cache.is_empty() { return hit }', add: '+ if cache.is_empty() { return hit }' },
+      { id: 'cond', title: 'Condition forcing (skips `is` bindings)', del: '- if s == "survived" { return .Some(.Survived) }', add: '+ if true { return .Some(.Survived) }' },
+      { id: 'pattern', title: 'Non-binding Option / Result pattern flip', del: '- if opt is .None { return fallback }', add: '+ if opt is .Some(_) { return fallback }' },
+      { id: 'bitwise', title: 'Bitwise & shift operators', del: '- let mask = (flags & 0xff) << 2', add: '+ let mask = (flags | 0xff) << 2' },
+    ];
+
+    const tabsEl = document.getElementById('mut-tabs');
+    MUTATORS.forEach((m, i) => {
+      const btn = document.createElement('button');
+      btn.className = 'mut-tab' + (i === 0 ? ' active' : '');
+      btn.textContent = m.id;
+      btn.onclick = () => {
+        document.querySelectorAll('.mut-tab').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        document.getElementById('mut-label').textContent = `${m.id} — ${m.title}`;
+        document.getElementById('mut-flag').textContent = `--kind ${m.id}`;
+        document.getElementById('mut-del').textContent = m.del;
+        document.getElementById('mut-add').textContent = m.add;
+      };
+      tabsEl.appendChild(btn);
+    });
+
+    // Interactive Hero Simulator
+    function runSim(mode) {
+      const cmd = document.getElementById('sim-cmd');
+      const panel = document.getElementById('score-panel');
+      const score = document.getElementById('sim-score');
+      const bar = document.getElementById('sim-bar');
+      const stats = document.getElementById('sim-stats');
+      const diffSt = document.getElementById('sim-diff-status');
+      const w2 = document.getElementById('w2');
+      const w2b = document.getElementById('w2-badge');
+
+      document.querySelectorAll('.sim-btn').forEach(b => b.classList.remove('active'));
+      if (mode === 'cold') document.getElementById('btn-cold').classList.add('active');
+      if (mode === 'warm') document.getElementById('btn-warm').classList.add('active');
+      if (mode === 'fix') document.getElementById('btn-fix').classList.add('active');
+
+      const fills = document.querySelectorAll('.worker-fill');
+      fills.forEach(f => { f.style.transition = 'none'; f.style.width = '0%'; });
+      void panel.offsetWidth;
+
+      if (mode === 'fix') {
+        cmd.textContent = 'lancet run . --file types.blood -j 4 --fail-on-survivor';
+        w2.classList.remove('surv');
+        w2b.className = 'w-badge kill';
+        w2b.textContent = '[KILL]';
+        diffSt.textContent = 'CAUGHT ✓ by lancet.score formatting';
+        diffSt.style.color = 'var(--emerald)';
+        panel.classList.add('perfect');
+        score.style.color = 'var(--emerald)';
+        score.textContent = '100.0% (75/75 caught)';
+        bar.style.width = '100%';
+        stats.innerHTML = '<span>Killed: 75</span><span>Survived: 0</span><span>Unviable: 0</span><span>Time: 5.2s (cached)</span>';
+      } else {
+        cmd.textContent = mode === 'warm'
+          ? 'lancet run . --file types.blood -j 4  # cone-hash cache warm'
+          : 'lancet run . --file types.blood -j 4 --clear-cache';
+        w2.classList.add('surv');
+        w2b.className = 'w-badge surv';
+        w2b.textContent = '[SURV]';
+        diffSt.textContent = 'SURVIVED — missed by tests';
+        diffSt.style.color = 'var(--rose)';
+        panel.classList.remove('perfect');
+        score.style.color = 'var(--rose)';
+        score.textContent = '86.6% (65/75 caught)';
+        bar.style.width = '86.6%';
+        stats.innerHTML = mode === 'warm'
+          ? '<span>Killed: 65</span><span>Survived: 10</span><span>Unviable: 0</span><span style="color:var(--emerald)">Cached: 75 (5.2s · 22.7×)</span>'
+          : '<span>Killed: 65</span><span>Survived: 10</span><span>Unviable: 0</span><span>Cached: 0 (117.8s)</span>';
+      }
+
+      const dur = mode === 'warm' ? 0.25 : 0.9;
+      fills.forEach((f, idx) => {
+        f.style.transition = `width ${dur + idx * 0.12}s cubic-bezier(0.22, 1, 0.36, 1)`;
+        requestAnimationFrame(() => { f.style.width = '100%'; });
+      });
+    }
+
+    document.getElementById('btn-cold').onclick = () => runSim('cold');
+    document.getElementById('btn-warm').onclick = () => runSim('warm');
+    document.getElementById('btn-fix').onclick = () => runSim('fix');
+    runSim('cold');
+
+    // Copy buttons
+    document.querySelectorAll('.copy-btn').forEach(btn => {
+      btn.onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(btn.dataset.copy);
+          const orig = btn.textContent;
+          btn.textContent = 'Copied ✓';
+          setTimeout(() => btn.textContent = orig, 1500);
+        } catch {}
+      };
+    });
+  </script>
+</body>
+</html>
