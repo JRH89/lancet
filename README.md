@@ -315,6 +315,7 @@ Pure, zero-dependency developer tools written in Blood (`v0.0.25+`):
 | **vein** | Semantic Git diff & typed effect/capability drift auditor | [jrh89.github.io/vein](https://jrh89.github.io/vein/) | [JRH89/vein](https://github.com/JRH89/vein) | [blood.so](https://blood.so/project/jrh89--vein/) |
 | **serum** | Effect-aware static HTML API docs & `llms.txt` exporter | [jrh89.github.io/serum](https://jrh89.github.io/serum/) | [JRH89/serum](https://github.com/JRH89/serum) | [blood.so](https://blood.so/project/jrh89--serum/) |
 | **bloodbank** | Zero-recipe CLI tool installer & manager (`cargo install` for Blood) | [jrh89.github.io/bloodbank](https://jrh89.github.io/bloodbank/) | [JRH89/bloodbank](https://github.com/JRH89/bloodbank) | — |
+| **ekg** | Pure-Blood SVG & terminal charting library + CLI + MCP server | [jrh89.github.io/ekg](https://jrh89.github.io/ekg/) | [JRH89/ekg](https://github.com/JRH89/ekg) | — |
 
 ## License
 
