@@ -318,6 +318,7 @@ Pure, zero-dependency developer tools written in Blood (`v0.0.25+`):
 | **ekg** | Pure-Blood SVG & terminal charting library + CLI + MCP server | [jrh89.github.io/ekg](https://jrh89.github.io/ekg/) | [JRH89/ekg](https://github.com/JRH89/ekg) | — |
 | **aorta** | Pure-Blood HTTP router, middleware & OpenAPI 3.1 framework + CLI | [jrh89.github.io/aorta](https://jrh89.github.io/aorta/) | [JRH89/aorta](https://github.com/JRH89/aorta) | — |
 | **coagulate** | Zod-style runtime schema validator & JSON Schema 2020-12 generator | [jrh89.github.io/coagulate](https://jrh89.github.io/coagulate/) | [JRH89/coagulate](https://github.com/JRH89/coagulate) | — |
+| **plasma** | Pure-Blood UI component kit & design system (`shadcn/ui` for Blood) | [jrh89.github.io/plasma](https://jrh89.github.io/plasma/) | [JRH89/plasma](https://github.com/JRH89/plasma) | — |
 
 ## License
 
