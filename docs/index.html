@@ -731,7 +731,7 @@
     }
     .suite-grid {
       display: grid;
-      grid-template-columns: repeat(3, 1fr);
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
       gap: 14px;
     }
     .suite-card {
@@ -1112,6 +1112,13 @@ lancet ui . -j auto</pre>
               <span class="suite-pill">DOCS &amp; LLMS.TXT ↗</span>
             </div>
             <div class="suite-desc">Effect-aware static HTML API docs (rustdoc for Blood) and llms.txt exporter.</div>
+          </a>
+          <a class="suite-card puddle-target" href="https://jrh89.github.io/bloodbank/">
+            <div class="suite-head">
+              <span class="suite-name">bloodbank</span>
+              <span class="suite-pill">CLI INSTALLER ↗</span>
+            </div>
+            <div class="suite-desc">Zero-recipe CLI tool installer &amp; manager (cargo install for Blood).</div>
           </a>
         </div>
       </div>
