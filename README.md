@@ -9,6 +9,7 @@
 [![Blood](https://img.shields.io/badge/Blood-v0.0.25%2B-be123c)](https://github.com/anomalyco/blood)
 [![Dependencies](https://img.shields.io/badge/deps-0%20(pure%20std)-10b981)](#architecture)
 [![License: MIT](https://img.shields.io/badge/license-MIT-3f3f46)](LICENSE)
+[![BloodPkg](https://bloodpkg.org/badge/jrh89/lancet.svg)](https://bloodpkg.org/pkg/jrh89/lancet/)
 
 **Blazing-fast incremental mutation testing, interactive TUI explorer, and MCP server for [Blood](https://github.com/anomalyco/blood) — written in pure, dependency-free Blood.**
 
